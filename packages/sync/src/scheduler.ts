@@ -94,6 +94,7 @@ export type Scheduler = {
    * when its definition is already absent. Returns whether a definition existed.
    * Cleanup failures reject; retry to finish. A concurrent update can reject
    * with ConflictError and must be retried if deletion is still intended.
+   * In-flight writes retry the original revision within the NATS API timeout.
    */
   delete(input: { id: string }): Promise<boolean>;
   /**
@@ -478,11 +479,25 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     const run = await readState(runKey(input.id));
     const existing = await loadDef(input.id, true);
     if (existing !== null) {
-      try { await store.purge(defKey(input.id), { previousSeq: existing.revision }); }
-      catch (error) {
-        if (!isCasConflict(error)) throw error;
-        if (await loadDef(input.id, true) !== null) {
-          throw new ConflictError(`${label}: schedule ${input.id} changed during delete; retry delete`);
+      const deadline = performance.now() + (ctx.jsm.getOptions().timeout ?? 0);
+      for (;;) {
+        try {
+          await store.purge(defKey(input.id), { previousSeq: existing.revision });
+          break;
+        } catch (error) {
+          if (!isCasConflict(error)) throw error;
+          const head = await loadDef(input.id, true);
+          if (head === null) break; // Another delete finished the same work.
+          if (head.revision !== existing.revision) {
+            throw new ConflictError(`${label}: schedule ${input.id} changed during delete; retry delete`);
+          }
+          // NATS can reject a second conditional write before the first one
+          // commits. Retry only our original revision, within the API timeout;
+          // never adopt a concurrent update or recreation for deletion.
+          if (performance.now() >= deadline) {
+            throw new ConflictError(`${label}: schedule ${input.id} is contended; retry delete`);
+          }
+          await Bun.sleep(25);
         }
       }
     }
