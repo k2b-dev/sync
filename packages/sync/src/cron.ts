@@ -65,13 +65,10 @@ const asInt = (value: string, fieldName: string): number => {
   return Number(value);
 };
 
-const normalizeDow = (value: number): number => {
-  if (value === 7) return 0;
-  return value;
-};
-
 const parseSegment = (segment: string, min: number, max: number, fieldName: string): number[] => {
-  const [base, stepRaw] = segment.split("/");
+  const stepParts = segment.split("/");
+  if (stepParts.length > 2) throw new Error(`invalid ${fieldName} step: ${segment}`);
+  const [base, stepRaw] = stepParts;
   const step = stepRaw === undefined ? 1 : asInt(stepRaw, `${fieldName} step`);
   if (step <= 0) throw new Error(`invalid ${fieldName} step: ${segment}`);
 
@@ -82,7 +79,9 @@ const parseSegment = (segment: string, min: number, max: number, fieldName: stri
 
   if (resolvedBase !== "*") {
     if (resolvedBase.includes("-")) {
-      const [a, b] = resolvedBase.split("-");
+      const rangeParts = resolvedBase.split("-");
+      if (rangeParts.length !== 2) throw new Error(`invalid ${fieldName} range: ${segment}`);
+      const [a, b] = rangeParts;
       if (a === undefined || b === undefined) throw new Error(`invalid ${fieldName} range: ${segment}`);
       start = asInt(a, fieldName);
       end = asInt(b, fieldName);
@@ -92,23 +91,9 @@ const parseSegment = (segment: string, min: number, max: number, fieldName: stri
     }
   }
 
-  if (fieldName === "day-of-week") {
-    const rawStart = start;
-    const rawEnd = end;
-    start = normalizeDow(start);
-    end = normalizeDow(end);
-
-    // Allow common cron notation like 1-7 (Mon-Sun), which wraps after normalization to 1-0.
-    if (rawStart !== rawEnd && start > end) {
-      const wrappedValues: number[] = [];
-      for (let v = start; v <= max; v += step) wrappedValues.push(v);
-      for (let v = min; v <= end; v += step) wrappedValues.push(v);
-      return wrappedValues;
-    }
-  }
-
   if (start < min || start > max || end < min || end > max || start > end) {
-    throw new Error(`out-of-range ${fieldName}: ${segment}`);
+    const hint = fieldName === "day-of-week" ? " (expected 0-7; Sunday is 0 or 7; ranges must be ascending)" : "";
+    throw new Error(`out-of-range ${fieldName}: ${segment}${hint}`);
   }
 
   const values: number[] = [];
@@ -123,11 +108,11 @@ const parseField = (raw: string, min: number, max: number, fieldName: string): C
     const trimmed = segment.trim();
     if (!trimmed) throw new Error(`invalid ${fieldName} field: "${raw}"`);
     for (const v of parseSegment(trimmed, min, max, fieldName)) {
-      values.add(fieldName === "day-of-week" ? normalizeDow(v) : v);
+      values.add(fieldName === "day-of-week" && v === 7 ? 0 : v);
     }
   }
   if (values.size === 0) throw new Error(`invalid ${fieldName} field: "${raw}"`);
-  return { any: false, values };
+  return { any: raw.split(",").includes("*"), values };
 };
 
 /**
@@ -248,6 +233,23 @@ const matchesCron = (spec: CronSpec, timestampMs: number, tz: string): boolean =
 // ==========================
 // Public API
 // ==========================
+
+/** Preserve every segment except those containing Sunday seven. */
+export const normalizeCronForBroker = (cron: string): string => {
+  parseCron(cron);
+  const weekday = cron.trim().split(/\s+/)[4];
+  if (weekday === undefined) return cron;
+  let changed = false;
+  const segments = weekday.split(",").flatMap((segment) => {
+    const hasSeven = segment.split("/")[0]?.split("-").some((value) => Number(value) === 7);
+    if (!hasSeven) return [segment];
+    changed = true;
+    return [...new Set(parseSegment(segment, 0, 7, "day-of-week").map((value) => value === 7 ? 0 : value))]
+      .toSorted((a, b) => a - b).map(String);
+  });
+  if (!changed) return cron;
+  return cron.replace(/\S+(\s*)$/, `${[...new Set(segments)].join(",")}$1`);
+};
 
 export const nextCronTimestamp = (cron: string, tz: string, afterTimestampMs: number): number => {
   const spec = parseCron(cron);

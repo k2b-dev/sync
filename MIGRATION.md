@@ -1,6 +1,12 @@
 # Migrating @k2b/sync v6 → v7
 
-v7 changes the default size of queues and jobs and adds two opt-in controls for them. Two changes can break an existing 6.x deployment: the smaller default byte limit and the stricter `terminalRetentionMs`. Everything else is additive.
+v7 changes the default size of queues and jobs and adds two opt-in controls for them. Three changes need attention when upgrading from 6.x to the current v7 API: the smaller default byte limit, the stricter `terminalRetentionMs`, and optional scheduler `nextRunAt` in 7.3. Everything else is additive.
+
+## Scheduler inspection in 7.3
+
+Scheduler `get()` and `list()` now return definitions whose cron or time zone cannot be evaluated, instead of rejecting the read. Their `nextRunAt` is now `nextRunAt?: Date`: callers must handle its absence and may read `configurationError` to explain the invalid configuration. Correct the definition with `create()` using the same ID, or remove it with `delete()`.
+
+Weekday `7` means Sunday and is normalized for NATS. An older failed create may have left a valid Sunday-seven definition without a broker clock. Inspection computes a Sunday `nextRunAt` and reports no `configurationError` for that record; retry `create()` with the same definition to publish the missing clock, even when it reports `{ created: false, updated: false }`.
 
 ## Smaller default stores
 
@@ -73,6 +79,7 @@ Constraints:
 
 - [ ] `sync.ready()` succeeds against your real cluster from every app, with no `ResourceDriftError` on `max_bytes` or `max_age`.
 - [ ] No job passes `terminalRetentionMs: 0`.
+- [ ] Scheduler `get()`/`list()` callers handle a missing `nextRunAt` and, when needed, display `configurationError`.
 - [ ] Explicit `retention` and `deadLetterRetention` fit the backlog you expect on every replica.
 - [ ] Producers of `whenFull: "reject"` queues and jobs handle `StoreFullError` and do not use `delayMs` or `at`.
 
@@ -125,7 +132,7 @@ await sync.ready();
 | `topic({ id })` | `sync.topic({ id, retention })` | Retention is required and explicit. Reads split into `live()` / `replay()` / `follow()` / `process({ consumer })`. Consumer groups are named durable consumers; pending recovery is NATS redelivery. Cursors are new and resource-bound; retention gaps throw `RetentionGapError`. |
 | `job({ id })` | `sync.job({ id })` | `submit({ key, input })` — the key is now the idempotency key (deduped within `dedupeWindowMs`). Lifecycle `after` callback → `onError` decision (`retry` / `dead_letter`). No stored results; keep run state in your database. `submitMany` adds bounded fan-out. |
 | `pump({ id, pull, dispatch })` | `sync.pump({ id, pull, dispatch })` | Same shape. State/checkpoints now live in NATS KV; `reconcile()` repairs lost wake-ups; `leaseMs` tunes crash takeover. Sinks must stay idempotent by `item.key`. |
-| `scheduler({ id })` | `sync.scheduler({ id })` | Same 5-field cron and timezone model. The broker (NATS message schedules) is now the clock: ticks are produced and retained even when no app process runs. Leader election is gone — per-schedule serial consumers replace it; `process()` (not `start()`) serves them. `misfire: "latest" \| "all"` replaces catch-up options. `runNow({ id, requestId })` deduplicates per request id within the 120 s duplicate window. Tick retention is `{ maxAgeMs, maxTicksPerSchedule }` (per schedule, not global bytes). |
+| `scheduler({ id })` | `sync.scheduler({ id })` | Same 5-field cron and timezone model; Sunday is `0` or `7`. Lists, ascending ranges and steps containing weekday `7` are normalized for NATS; stored cron text is preserved. Descending ranges and malformed segments reject before writes. Invalid stored definitions remain in `get()`/`list()` with `configurationError` and no `nextRunAt`, so they can be corrected or deleted. The broker (NATS message schedules) is now the clock: ticks are produced and retained even when no app process runs. Leader election is gone — per-schedule serial consumers replace it; `process()` (not `start()`) serves them. `misfire: "latest" \| "all"` replaces catch-up options. `runNow({ id, requestId })` deduplicates per request id within the 120 s duplicate window. Tick retention is `{ maxAgeMs, maxTicksPerSchedule }` (per schedule, not global bytes). |
 | `ephemeral({ id, ttlMs })` | `sync.ephemeral({ id, ttlMs })` | Same role. `watch({ after })` replaces the change-stream reader; a too-old revision yields one `resync_required` event and ends. TTLs round up to whole seconds (min 1s). |
 | — | `sync.objectStore({ id, retention, maxObjectBytes })` | New: explicit streamed artifacts with `ObjectRef` for queue/job payloads. Sync never auto-offloads oversized payloads. |
 | `retry(...)` | `retry(...)` from `@k2b/sync` or `@k2b/sync/retry` | Unchanged callback model; Redis-specific error codes removed from `isRetryableTransportError()`. |
