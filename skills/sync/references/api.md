@@ -5,7 +5,7 @@ All primitives are created from a `Sync` instance and share these conventions:
 - Factories perform no I/O; `await handle.ready()` (or the first operation) waits for provisioning. Provisioning refuses (`UnsupportedServerError`) any `maxPayloadBytes`/`maxValueBytes`/`maxPageBytes` the connected server's `max_payload` cannot carry (headers count too — keep a small margin); size the server for the largest publish.
 - `tenantId?` defaults to `"default"`. Ids, tenant ids, keys, and consumer names are non-empty UTF-8 strings ≤ 96 bytes.
 - `meta?: Record<string, JsonValue>` travels with messages/events.
-- `Worker` handles: `{ active, capacity, stop(), drain({ timeoutMs? }), [Symbol.asyncDispose] }`.
+- `Worker` handles: `{ active, capacity, stop(), drain({ timeoutMs? }), [Symbol.asyncDispose] }`. Drain waits for reserved fetch/provisioning work too; a stalled broker request can use the timeout plus 1 s settlement period, with `sync.drain()` reporting `timedOut: true, aborted: 0` when no handler was aborted.
 
 ```ts
 type SyncConfig = {
@@ -274,17 +274,23 @@ await s.create({
   // context: { scheduleId, runId, runNumber, slot, trigger: "schedule"|"manual", attempt, signal, heartbeat() }
 }); // → { created, updated }; republish is self-healing and idempotent
 
-await s.process({ concurrency?, signal? }); // serves locally created schedules; serial per schedule
+await s.process({ concurrency?, signal? }); // serves locally created schedules; serial while the consumer stays intact
 await s.runNow({ id, requestId }); // → { runId }; durably accepted; requestId dedupes within the 120s window
 await s.awaitRun({ id, runId, timeoutMs? }); // { completed, error? } — wait for terminal settlement
 await s.get({ id });               // ScheduleInfo | null: cron, timezone, misfire, nextRunAt, runNumber,
                                    // failureCount, lastError?, lastRunId?, lastCompletedAt?, createdAt,
                                    // updatedAt, handlerAvailable (process-local)
 await s.list();
-await s.delete({ id });            // cancels the broker schedule and drops its retained ticks
+await s.delete({ id });            // boolean: whether a definition existed; always cleans the schedule's broker state
 ```
 
-The broker produces ticks while every app process is offline; a later `start()` executes them per misfire policy. Handler failure retries per `delivery`, then increments `failureCount` and drops the slot.
+`delete()` unregisters the calling handle's handler and removes the broker schedule, retained ticks, manual runs, run state, and consumer, including leftovers without a definition. Repeated deletion is safe; cleanup failures reject and can be retried. Other handles keep their local handlers but only recover consumers when the shared definition exists. A later `create()` with the same ID can be served by those handles. An older binary can still recreate a consumer during a rolling update; repeat deletion after it stops.
+
+Running handlers may finish and write history after deletion, overlapping a recreated definition; drain all replicas first when recreation needs empty history. Concurrent deletion and consumer recovery may redeliver work or reset a pause, so handlers stay idempotent and pause is reapplied after lifecycle changes. A conflicting create or delete can reject with `ConflictError`; retry creation only if the schedule is still wanted, or retry deletion if removal is still intended. Deletion does not reset the 120 s request-ID duplicate window.
+
+A failed or timed-out create can leave an orphan clock: retry create only if still wanted, or delete it. Restricted accounts need the `STREAM.MSG.GET` and `STREAM.MSG.DELETE` APIs. A crash during consumer provisioning can leave an orphan until recovery or deletion. A runNow racing deletion can be removed without execution or survive into recreation. Provisioning/verification errors occupy a local slot through the attempt and retry backoff. Consumer resets can restart attempt counts and retain ticks from the previous definition. If deletion fails after a tick purge, complete deletion before relying on recreated workers.
+
+The broker produces ticks while every app process is offline; a later `process()` executes them per misfire policy. Handler failure retries per `delivery`, then increments `failureCount` and drops the slot.
 
 ## mutex
 
@@ -400,7 +406,7 @@ runtime returns `false` without renewing or emitting a loss event.
 
 ## Errors
 
-`SyncError` base; `SyncLifecycleError`, `UnsupportedServerError`, `InvalidNameError` (name/bounds violations), `SyncUsageError` (API misuse: mutually exclusive options, reader on partitioned queues, foreign ObjectRef, reserved metadata, invalid cron), `NotFoundError` (missing dead letter / schedule), `ConflictingResourceDeclarationError`, `ResourceIdentityCollisionError`, `ResourceDriftError { resource, differences }`, `PayloadTooLargeError { actualBytes, maxBytes }`, `ObjectTooLargeError`, `StaleDeliveryError`, `RetentionGapError { requested, firstAvailable, resumeAfter }`, `CursorMismatchError`, `BatchSubmitError { accepted, duplicates }`, `StoreFullError` (queue/job with `whenFull: "reject"` at its limit; nothing accepted), `ConflictError` (lost expectedAfter race), `SnapshotOverflowError { maxEntries }`. Config validation throws plain `RangeError`; empty namespace/application throws `SyncLifecycleError`; non-serializable payloads throw `TypeError`.
+`SyncError` base; `SyncLifecycleError`, `UnsupportedServerError`, `InvalidNameError` (name/bounds violations), `SyncUsageError` (API misuse: mutually exclusive options, reader on partitioned queues, foreign ObjectRef, reserved metadata, invalid cron), `NotFoundError` (missing dead letter / schedule), `ConflictingResourceDeclarationError`, `ResourceIdentityCollisionError`, `ResourceDriftError { resource, differences }`, `PayloadTooLargeError { actualBytes, maxBytes }`, `ObjectTooLargeError`, `StaleDeliveryError`, `RetentionGapError { requested, firstAvailable, resumeAfter }`, `CursorMismatchError`, `BatchSubmitError { accepted, duplicates }`, `StoreFullError` (queue/job with `whenFull: "reject"` at its limit; nothing accepted), `ConflictError` (lost expectedAfter or schedule create/delete race), `SnapshotOverflowError { maxEntries }`. Config validation throws plain `RangeError`; empty namespace/application throws `SyncLifecycleError`; non-serializable payloads throw `TypeError`.
 
 ## NATS feature map
 

@@ -15,7 +15,7 @@ import type { WorkerRuntime } from "./worker.ts";
  */
 export const runPullLoop = async (
   wr: WorkerRuntime,
-  getConsumer: () => Promise<Consumer>,
+  getConsumer: () => Promise<Consumer | null>,
   onMessage: (msg: JsMsg, signal: AbortSignal) => Promise<void>,
   options: {
     events: EventHub;
@@ -48,30 +48,37 @@ export const runPullLoop = async (
     let started = 0;
     try {
       const consumer = await getConsumer();
-      const batch = await consumer.fetch({ max_messages: granted, expires: Math.max(options.pollExpiresMs ?? 5_000, 1_000) });
-      currentBatch = batch;
-      // stop() may have fired while the fetch call was in flight — the
-      // one-shot stop hook saw currentBatch === null then.
-      if (wr.stopping) batch.stop();
-      for await (const msg of batch) {
-        if (wr.stopping) break; // unhandled deliveries redeliver after ackWait
-        started += 1;
-        wr.track(
-          (signal) =>
-            onMessage(msg, signal).catch((error) => {
-              // Settlement code itself failed (e.g. claim store unavailable):
-              // surface it and hand the delivery back with a short backoff
-              // instead of holding it silently until ackWait or redelivering
-              // in a hot loop. nak() is a no-op after an ack.
-              options.events.emit({
-                type: "handler_error",
-                resource: options.resource,
-                error: `delivery ${msg.seq}: ${asError(error).message}`,
-              });
-              msg.nak(1_000);
-            }),
-          { fromReservation: true },
-        );
+      if (consumer === null) {
+        // A schedule can be absent on the broker while its handler remains
+        // registered on another replica. Rotate slots like an empty poll,
+        // without reporting expected absence as a transport failure.
+        await Promise.race([Bun.sleep(options.pollExpiresMs ?? 5_000), wr.stopped]);
+      } else {
+        const batch = await consumer.fetch({ max_messages: granted, expires: Math.max(options.pollExpiresMs ?? 5_000, 1_000) });
+        currentBatch = batch;
+        // stop() may have fired while the fetch call was in flight — the
+        // one-shot stop hook saw currentBatch === null then.
+        if (wr.stopping) batch.stop();
+        for await (const msg of batch) {
+          if (wr.stopping) break; // unhandled deliveries redeliver after ackWait
+          started += 1;
+          wr.track(
+            (signal) =>
+              onMessage(msg, signal).catch((error) => {
+                // Settlement code itself failed (e.g. claim store unavailable):
+                // surface it and hand the delivery back with a short backoff
+                // instead of holding it silently until ackWait or redelivering
+                // in a hot loop. nak() is a no-op after an ack.
+                options.events.emit({
+                  type: "handler_error",
+                  resource: options.resource,
+                  error: `delivery ${msg.seq}: ${asError(error).message}`,
+                });
+                msg.nak(1_000);
+              }),
+            { fromReservation: true },
+          );
+        }
       }
     } catch (error) {
       if (wr.stopping) return;
