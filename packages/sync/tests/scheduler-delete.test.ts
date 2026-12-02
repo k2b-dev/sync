@@ -37,7 +37,11 @@ const fixture = async () => {
   return {
     namespace, connections, syncs, a, b, jsm, stream, durable, events,
     definition: { id: "task", cron: "0 0 1 1 *", process: async () => {} },
-    consumers: async () => (await jsm.streams.info(stream)).state.consumer_count,
+    consumers: async () => {
+      let count = 0;
+      for await (const consumer of jsm.consumers.list(stream)) count += 1;
+      return count;
+    },
   };
 };
 
@@ -154,13 +158,41 @@ describe("idempotent scheduler deletion across replicas", () => {
     expect(await f.consumers()).toBe(1);
   }), 30_000);
 
-  test("starting a stale handle after remote deletion does not provision a consumer", () => withReplicas(async (f) => {
+  test("duplicate handles in one runtime retain valid same-ID recreation", () => withReplicas(async (f) => {
+    const second = f.syncs[0]!.scheduler({ id: "shared" });
+    let runs = 0;
+    await f.a.create(f.definition);
+    await second.create({ ...f.definition, process: async () => { runs += 1; } });
+    const worker = await second.process();
+    await waitFor(async () => (await f.consumers()) === 1);
+    await f.a.delete({ id: "task" });
+    await worker.drain();
+    await f.a.create(f.definition);
+    await second.process();
+    await f.a.runNow({ id: "task", requestId: "same-runtime" });
+    await waitFor(() => runs === 1);
+    expect(() => f.syncs[0]!.scheduler({ id: "shared", delivery: { ackWaitMs: 90_000 } }))
+      .toThrow("different config");
+  }), 30_000);
+
+  test("starting a stale handle after remote deletion neither provisions nor repeatedly deletes a consumer", () => withReplicas(async (f) => {
     await f.a.create(f.definition);
     await f.b.create(f.definition);
     expect(await f.a.delete({ id: "task" })).toBe(true);
-    await f.b.process();
-    await Bun.sleep(3_200);
-    expect(await f.consumers()).toBe(0);
+    const nc = f.connections[1]!;
+    const request = nc.request.bind(nc);
+    let deletes = 0;
+    nc.request = async (target, payload, options) => {
+      if (target.includes(`.CONSUMER.DELETE.${f.stream}.`)) deletes += 1;
+      return request(target, payload, options);
+    };
+    try {
+      const worker = await f.b.process();
+      await Bun.sleep(3_200); // more than two absent-definition polls
+      await worker.drain();
+      expect(await f.consumers()).toBe(0);
+      expect(deletes).toBe(0);
+    } finally { nc.request = request; }
   }), 30_000);
 
   test("a missing schedule does not starve another schedule on the same worker", () => withReplicas(async (f) => {
@@ -231,7 +263,7 @@ describe("idempotent scheduler deletion across replicas", () => {
       const entered = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       let created = false;
-      let failed = false;
+      let failures = 0;
       nc.request = async (subject, payload, options) => {
         if (subject.includes(`.CONSUMER.DURABLE.CREATE.${f.stream}.`)) {
           entered.resolve();
@@ -240,8 +272,8 @@ describe("idempotent scheduler deletion across replicas", () => {
           created = true;
           return response;
         }
-        if (created && !failed && (stage === "verification" ? subject.includes(".STREAM.MSG.GET.KV_") : subject.includes(`.CONSUMER.DELETE.${f.stream}.`))) {
-          failed = true;
+        if (created && failures < 2 && (stage === "verification" ? subject.includes(".STREAM.MSG.GET.KV_") : subject.includes(`.CONSUMER.DELETE.${f.stream}.`))) {
+          failures += 1;
           throw new Error("definition verification unavailable");
         }
         return request(subject, payload, options);
@@ -251,10 +283,57 @@ describe("idempotent scheduler deletion across replicas", () => {
         await entered.promise;
         await f.a.delete({ id: "task" });
         release.resolve();
-        await waitFor(() => failed);
+        await waitFor(() => failures === 2);
         await waitFor(async () => (await f.consumers()) === 0);
-        expect(f.events.some((event) => event.error?.includes("definition verification unavailable"))).toBe(true);
+        await waitFor(() => f.events.some((event) => event.error?.includes("definition verification unavailable")));
       } finally { release.resolve(); nc.request = request; }
+    }), 30_000);
+  }
+
+  for (const failVerification of [false, true]) {
+    test(`drain waits for late consumer cleanup${failVerification ? " after a verification error" : ""}`, () => withReplicas(async (f) => {
+      await f.a.create(f.definition);
+      await f.b.create(f.definition);
+      const nc = f.connections[1]!;
+      const request = nc.request.bind(nc);
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let created = false;
+      let failed = false;
+      nc.request = async (subject, payload, options) => {
+        if (subject.includes(`.CONSUMER.DURABLE.CREATE.${f.stream}.`)) {
+          entered.resolve();
+          await release.promise;
+          const response = await request(subject, payload, options);
+          created = true;
+          return response;
+        }
+        if (failVerification && created && !failed && subject.includes(".STREAM.MSG.GET.KV_")) {
+          failed = true;
+          throw new Error("post-create read unavailable");
+        }
+        return request(subject, payload, options);
+      };
+      const worker = await f.b.process();
+      let drained = false;
+      let draining: Promise<void> | undefined;
+      try {
+        await entered.promise;
+        await f.a.delete({ id: "task" });
+        draining = worker.drain().then(() => { drained = true; });
+        await Bun.sleep(50);
+        expect(drained).toBe(false);
+        release.resolve();
+        await draining;
+        expect(created).toBe(true);
+        expect(failed).toBe(failVerification);
+        await waitFor(async () => (await f.consumers()) === 0);
+      } finally {
+        release.resolve();
+        await draining;
+        nc.request = request;
+        await worker.drain();
+      }
     }), 30_000);
   }
 
@@ -278,6 +357,94 @@ describe("idempotent scheduler deletion across replicas", () => {
       expect(await f.jsm.streams.getMessage(f.stream, { last_by_subj: subject })).toBeNull();
     } finally { release.resolve(); await creation; nc.request = request; }
     expect(await f.b.create(f.definition)).toEqual({ created: true, updated: false });
+  }), 30_000);
+
+  test("create reports ConflictError when delete already removed its publication", () => withReplicas(async (f) => {
+    await f.a.ready();
+    await f.b.ready();
+    const nc = f.connections[1]!;
+    const request = nc.request.bind(nc);
+    const published = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const subject = `${subjectRoot(resourceIdentity(f.namespace, "scheduler", "shared"))}.sched.${subjectToken("task", "schedule id")}`;
+    nc.request = async (target, payload, options) => {
+      const response = await request(target, payload, options);
+      if (target === subject) { published.resolve(); await release.promise; }
+      return response;
+    };
+    const creating = f.b.create(f.definition).catch((error: unknown) => error);
+    try {
+      await published.promise;
+      expect(await f.a.delete({ id: "task" })).toBe(true);
+      release.resolve();
+      expect(await creating).toMatchObject({ name: "ConflictError" });
+    } finally { release.resolve(); await creating; nc.request = request; }
+  }), 30_000);
+
+  for (const late of ["clock", "manual", "tick"] as const) {
+    test(`delete clears a ${late} accepted after its first cutoff and before its definition purge`, () => withReplicas(async (f) => {
+      await f.a.ready();
+      await f.b.ready();
+      const root = subjectRoot(resourceIdentity(f.namespace, "scheduler", "shared"));
+      const token = subjectToken("task", "schedule id");
+      const key = `$KV.S6_SK_${resourceIdentity(f.namespace, "scheduler", "shared").hash}.def.${token}`;
+      const nc = f.connections[0]!;
+      const request = nc.request.bind(nc);
+      const peer = f.connections[1]!;
+      const peerRequest = peer.request.bind(peer);
+      const publishing = Promise.withResolvers<void>();
+      const publish = Promise.withResolvers<void>();
+      const purging = Promise.withResolvers<void>();
+      const purge = Promise.withResolvers<void>();
+      peer.request = async (target, payload, options) => {
+        if (late === "clock" && target === `${root}.sched.${token}`) {
+          publishing.resolve(); await publish.promise;
+        }
+        return peerRequest(target, payload, options);
+      };
+      nc.request = async (target, payload, options) => {
+        if (target === key && options?.headers?.get("KV-Operation") === "PURGE") {
+          purging.resolve(); await purge.promise;
+        }
+        return request(target, payload, options);
+      };
+      const creating = f.b.create(f.definition);
+      let deleting: Promise<boolean> | undefined;
+      try {
+        if (late === "clock") await publishing.promise;
+        else await creating;
+        deleting = f.a.delete({ id: "task" });
+        await purging.promise;
+        publish.resolve();
+        await creating;
+        if (late === "manual") await f.b.runNow({ id: "task", requestId: "before-purge" });
+        if (late === "tick") await jetstream(peer).publish(`${root}.tick.${token}`, JSON.stringify({ trigger: "schedule" }));
+        purge.resolve();
+        expect(await deleting).toBe(true);
+        for (const kind of ["sched", "tick", "run"]) {
+          expect(await f.jsm.streams.getMessage(f.stream, { last_by_subj: `${root}.${kind}.${token}` })).toBeNull();
+        }
+      } finally {
+        publish.resolve(); purge.resolve(); await creating; await deleting;
+        nc.request = request; peer.request = peerRequest;
+      }
+    }), 30_000);
+  }
+
+  test("delete then identical create admits from the leader before attempting a KV create", () => withReplicas(async (f) => {
+    await f.a.create(f.definition);
+    await f.b.ready();
+    await f.a.delete({ id: "task" });
+    const nc = f.connections[1]!;
+    const request = nc.request.bind(nc);
+    let writing = false;
+    nc.request = async (subject, payload, options) => {
+      if (subject.startsWith("$KV.")) writing = true;
+      if (!writing && subject.includes(".DIRECT.GET.KV_")) throw new Error("follower definition read must not authorize create");
+      return request(subject, payload, options);
+    };
+    try { expect(await f.b.create(f.definition)).toEqual({ created: true, updated: false }); }
+    finally { nc.request = request; }
   }), 30_000);
 
   test("definition CAS prevents deleting a concurrent update", () => withReplicas(async (f) => {
@@ -305,7 +472,8 @@ describe("idempotent scheduler deletion across replicas", () => {
   }), 30_000);
 
   test("an absent-definition delete preserves a concurrent create and accepted manual run", () => withReplicas(async (f) => {
-    await f.a.ready();
+    await f.a.create({ ...f.definition, id: "unrelated" });
+    await f.b.ready();
     const nc = f.connections[0]!;
     const request = nc.request.bind(nc);
     const entered = Promise.withResolvers<void>();
@@ -365,9 +533,34 @@ describe("idempotent scheduler deletion across replicas", () => {
 
   test("concurrent deletes finish cleanup and deleting never-created IDs adds no KV entries", () => withReplicas(async (f) => {
     await f.a.create(f.definition);
-    await f.a.process();
+    const worker = await f.a.process();
     await waitFor(async () => (await f.consumers()) === 1);
-    await Promise.all([f.a.delete({ id: "task" }), f.b.delete({ id: "task" })]);
+    await worker.drain();
+    await f.b.ready();
+    const key = `$KV.S6_SK_${resourceIdentity(f.namespace, "scheduler", "shared").hash}.def.${subjectToken("task", "schedule id")}`;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let purges = 0;
+    const requests = f.connections.map((nc) => nc.request.bind(nc));
+    f.connections.forEach((nc, index) => {
+      nc.request = async (target, payload, options) => {
+        if (target === key && options?.headers?.get("KV-Operation") === "PURGE") {
+          purges += 1;
+          if (purges === 2) entered.resolve();
+          await release.promise;
+        }
+        return requests[index]!(target, payload, options);
+      };
+    });
+    const deleting = Promise.all([f.a.delete({ id: "task" }), f.b.delete({ id: "task" })]);
+    try {
+      await entered.promise;
+      release.resolve();
+      expect(await deleting).toEqual([true, true]);
+    } finally {
+      release.resolve(); await deleting;
+      f.connections.forEach((nc, index) => { nc.request = requests[index]!; });
+    }
     expect(await f.consumers()).toBe(0);
     const bucket = `KV_S6_SK_${resourceIdentity(f.namespace, "scheduler", "shared").hash}`;
     const before = (await f.jsm.streams.info(bucket)).state.messages;

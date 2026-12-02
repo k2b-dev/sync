@@ -78,7 +78,7 @@ export const createWorkerRuntime = (
   };
 
   const maybeFinish = (): void => {
-    if (!stopping || active > 0 || finished) return;
+    if (!stopping || active > 0 || reserved > 0 || finished) return;
     finished = true;
     options.signal?.removeEventListener("abort", stop);
     hooks.onFinished?.();
@@ -127,26 +127,26 @@ export const createWorkerRuntime = (
     if (finished) return; // a prior forced drain already abandoned the leftovers
     const timeoutMs = drainOptions.timeoutMs ?? 30_000;
     const deadline = Date.now() + timeoutMs;
-    while (active > 0 && Date.now() < deadline) {
+    while ((active > 0 || reserved > 0) && Date.now() < deadline) {
       await new Promise<void>((resolve) => {
         waiters.add(resolve);
         setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now())));
       });
     }
-    if (active > 0) {
+    if (active > 0 || reserved > 0) {
       for (const controller of controllers) controller.abort();
       // Give aborted handlers a moment to settle (nak, cleanup).
       const settleDeadline = Date.now() + 1_000;
-      while (active > 0 && Date.now() < settleDeadline) {
+      while ((active > 0 || reserved > 0) && Date.now() < settleDeadline) {
         await new Promise<void>((resolve) => {
           waiters.add(resolve);
           setTimeout(resolve, 50);
         });
       }
-      if (active > 0 && !finished) {
-        // A handler ignored its abort signal. Count it as aborted and finish
-        // the worker so later drains do not wait for it again; its deliveries
-        // are recovered by other processes after ackWait expiry.
+      if ((active > 0 || reserved > 0) && !finished) {
+        // A handler ignored abort, or a broker request is still in flight.
+        // Finish within the drain bound; count only handlers as aborted.
+        // Unsettled deliveries recover elsewhere after ackWait expiry.
         aborted += active;
         finished = true;
         options.signal?.removeEventListener("abort", stop);
@@ -194,6 +194,7 @@ export const createWorkerRuntime = (
     releaseReserved: (count) => {
       reserved = Math.max(0, reserved - count);
       notifyWaiters();
+      maybeFinish();
     },
     waitForSlot: () => {
       if (stopping || freeSlots() > 0) return Promise.resolve();

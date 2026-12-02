@@ -82,12 +82,15 @@ export type ScheduleInfo = {
 
 export type Scheduler = {
   ready(): Promise<void>;
+  /** Retry on ConflictError when deletion races creation; broker failures reject. */
   create(config: ScheduleDefinition): Promise<{ created: boolean; updated: boolean }>;
   /** Serve locally created schedules. Like every process(), returns a Worker. */
   process(options?: ProcessOptions): Promise<Worker>;
   /**
    * Remove the local handler and all broker state for this schedule, even
    * when its definition is already absent. Returns whether a definition existed.
+   * Cleanup failures reject; retry to finish. A concurrent update can reject
+   * with ConflictError and must be retried if deletion is still intended.
    */
   delete(input: { id: string }): Promise<boolean>;
   /**
@@ -324,6 +327,17 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     return ack.seq;
   };
 
+  const deleteScheduleMessage = async (sequence: number): Promise<void> => {
+    const ctx = await runtime.context();
+    try { await ctx.jsm.streams.deleteMessage(stream, sequence); }
+    catch (error) {
+      // Concurrent deletes and schedule rollups can already have removed it.
+      if (!(error instanceof JetStreamApiError) || ![10043, 10057].includes(error.code)) throw error;
+      // 10043 can also wrap a storage failure; confirm the target is gone.
+      if (error.code === 10043 && await ctx.jsm.streams.getMessage(stream, { seq: sequence }) !== null) throw error;
+    }
+  };
+
   /**
    * Publish (via per-subject rollup) the broker-side schedule message and
    * converge: last-write-wins means a delayed publish of an OLDER definition
@@ -342,7 +356,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
       if (head === null) {
         // A publish can finish after deletion's cutoff. Remove only this
         // publication, never a later create's schedule on the same subject.
-        await ctx.jsm.streams.deleteMessage(stream, publishedSequence);
+        await deleteScheduleMessage(publishedSequence);
         throw new ConflictError(`${label}: schedule ${record.id} was deleted during create; retry create`);
       }
       if (retained >= head.revision) return;
@@ -369,7 +383,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     await declaration.ready();
 
     const store = await getKv();
-    const existing = await loadDef(definition.id);
+    const existing = await loadDef(definition.id, true);
     const now = new Date().toISOString();
     const record: DefRecord = {
       id: definition.id,
@@ -394,7 +408,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     let didUpdate = false;
     for (let attempt = 0; attempt < 10 && revision === null; attempt++) {
       try {
-        const current = attempt === 0 ? existing : await loadDef(definition.id);
+        const current = attempt === 0 ? existing : await loadDef(definition.id, true);
         if (current === null) {
           revision = await store.create(defKey(definition.id), encodeJson(label, record, 16 * 1024));
           didCreate = true;
@@ -428,6 +442,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     const ctx = await runtime.context();
     const deadline = performance.now() + (ctx.jsm.getOptions().timeout ?? 0);
     for (;;) {
+      if (await loadDef(scheduleId, true) !== null) return;
       let failure: unknown;
       try {
         await ctx.jsm.consumers.delete(stream, consumerName(identity, scheduleId));
@@ -454,11 +469,10 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     const store = await getKv();
     // Bound every purge before reading the definition: a create that starts
     // after an absent-definition read owns newer messages and must survive.
-    const cutoff = (await ctx.jsm.streams.info(stream)).state.last_seq + 1;
+    const firstSequence = (await ctx.jsm.streams.info(stream)).state.last_seq;
+    const registered = registry.get(input.id);
     const run = await readState(runKey(input.id));
     const existing = await loadDef(input.id, true);
-    const schedule = await ctx.jsm.streams.getMessage(stream, { last_by_subj: schedSubject(input.id) });
-    registry.delete(input.id);
     if (existing !== null) {
       try { await store.purge(defKey(input.id), { previousSeq: existing.revision }); }
       catch (error) {
@@ -468,16 +482,20 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
         }
       }
     }
-    // Removing the retained schedule message stops its broker clock. Use
-    // sequence bounds, since cancelling by subject could cancel a new create.
-    if (schedule !== null && existing !== null && decodeJson<{ revision: number }>(schedule.data).revision <= existing.revision) {
-      await ctx.jsm.streams.deleteMessage(stream, schedule.seq);
+    if (registry.get(input.id) === registered) registry.delete(input.id);
+    // Include work accepted before the definition purge, unless a newer
+    // definition now owns it. A late creator checks its own publication too.
+    const secondSequence = (await ctx.jsm.streams.info(stream)).state.last_seq;
+    const head = await loadDef(input.id, true);
+    const lastSequence = head === null ? secondSequence : firstSequence;
+    // NATS 2.14.0/1 treat filtered seq:1 purges as unbounded. Empty streams
+    // need no purge, and skipping also preserves a concurrent first create.
+    if (lastSequence > 0) {
+      const cutoff = lastSequence + 1;
+      for (const filter of [schedSubject(input.id), tickSubject(input.id), manualSubject(input.id)]) {
+        await ctx.jsm.streams.purge(stream, { filter, seq: cutoff });
+      }
     }
-    await ctx.jsm.streams.purge(stream, { filter: schedSubject(input.id), seq: cutoff });
-    // Drop retained ticks and manual runs: processed-ness lived in the deleted
-    // consumer, so a later re-create must not resurrect old history.
-    await ctx.jsm.streams.purge(stream, { filter: tickSubject(input.id), seq: cutoff });
-    await ctx.jsm.streams.purge(stream, { filter: manualSubject(input.id), seq: cutoff });
     if (run.data !== null) {
       try { await store.purge(runKey(input.id), { previousSeq: run.revision }); }
       catch (error) { if (!isCasConflict(error)) throw error; }
@@ -677,6 +695,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     active.served.add(scheduleId);
     const durable = consumerName(identity, scheduleId);
     let unverified = true;
+    const cleanup = { pending: false };
     const setup = async (): Promise<void> => {
       await runPullLoop(
         active.wr,
@@ -685,7 +704,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
           // Keep this flag on ANY failed provisioning/verification attempt,
           // even if the consumer now exists. Also preserves startup drift checks.
           if (unverified) {
-            if (!await ensureDefinedScheduleConsumer(scheduleId)) return null;
+            if (!await ensureDefinedScheduleConsumer(scheduleId, cleanup)) return null;
             unverified = false;
           }
           try {
@@ -713,8 +732,8 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
           pollExpiresMs: 1_500,
         },
       );
-      if (unverified && await loadDef(scheduleId, true) === null) await deleteScheduleConsumer(scheduleId);
       active.served.delete(scheduleId);
+      if (!active.wr.stopping && registry.has(scheduleId)) attachLoop(active, scheduleId);
     };
     setup().catch((error) => {
       runtime.events.emit({ type: "handler_error", resource: config.id, kind: "scheduler", error: asError(error).message });
@@ -762,19 +781,31 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
   };
 
   /** Shared guard for startup, recovery, pause and resume. */
-  const ensureDefinedScheduleConsumer = async (scheduleId: string): Promise<boolean> => {
-    if (await loadDef(scheduleId, true) === null) {
-      // A previous attempt may have created the consumer before verification
-      // failed; absence is also a cleanup obligation on the next attempt.
-      await deleteScheduleConsumer(scheduleId);
-      return false;
+  const ensureDefinedScheduleConsumer = async (scheduleId: string, cleanup = { pending: false }): Promise<boolean> => {
+    try {
+      if (await loadDef(scheduleId, true) === null) {
+        if (cleanup.pending) await deleteScheduleConsumer(scheduleId);
+        cleanup.pending = false;
+        return false;
+      }
+      cleanup.pending = true;
+      await ensureScheduleConsumer(scheduleId);
+      if (await loadDef(scheduleId, true) === null) {
+        await deleteScheduleConsumer(scheduleId);
+        cleanup.pending = false;
+        return false;
+      }
+      cleanup.pending = false;
+      return true;
+    } catch (error) {
+      // Cleanup stays inside the pull reservation, so drain waits for it even
+      // when provisioning or verification fails while the worker is stopping.
+      if (cleanup.pending && await loadDef(scheduleId, true) === null) {
+        await deleteScheduleConsumer(scheduleId);
+        cleanup.pending = false;
+      }
+      throw error;
     }
-    await ensureScheduleConsumer(scheduleId);
-    if (await loadDef(scheduleId, true) === null) {
-      await deleteScheduleConsumer(scheduleId);
-      return false;
-    }
-    return true;
   };
 
   const awaitRun: Scheduler["awaitRun"] = async (input) => {
