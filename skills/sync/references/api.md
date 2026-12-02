@@ -277,14 +277,16 @@ await s.create({
 await s.process({ concurrency?, signal? }); // serves locally created schedules; serial while the consumer stays intact
 await s.runNow({ id, requestId }); // → { runId }; durably accepted; requestId dedupes within the 120s window
 await s.awaitRun({ id, runId, timeoutMs? }); // { completed, error? } — wait for terminal settlement
-await s.get({ id });               // ScheduleInfo | null: cron, timezone, misfire, nextRunAt, runNumber,
+await s.get({ id });               // ScheduleInfo | null: cron, timezone, misfire, nextRunAt?, configurationError?, runNumber,
                                    // failureCount, lastError?, lastRunId?, lastCompletedAt?, createdAt,
                                    // updatedAt, handlerAvailable (process-local)
 await s.list();
 await s.delete({ id });            // boolean: whether a definition existed; always cleans the schedule's broker state
 ```
 
-Cron weekdays are `0-6` (Sunday is `0`), with ascending ranges. Use `0,5-6` for Friday through Sunday. Weekday `7`, including a list or range containing it, throws `SyncUsageError` before schedule state is written. Correct the expression and retry `create()`; older versions failed later at broker provisioning.
+Cron weekdays are `0-7`; `0` and `7` both mean Sunday. Ascending ranges and steps expand before Sunday normalization: `5-7` is Friday through Sunday, `1-7/2` is Monday, Wednesday, Friday and Sunday, and `0,7` is Sunday once. Sync rewrites only weekday fields whose values or range endpoints contain `7` for NATS, preserving the original stored cron and every other expression's exact text. Descending ranges and malformed segments (`1-5-7`, `*/2/3`) throw `SyncUsageError` before writes.
+
+`get()` and `list()` remain usable with invalid stored definitions. Such an entry has `configurationError` and omits `nextRunAt`; correct it with `create()` using the same ID, or remove it with `delete()`. Valid entries still have `nextRunAt`.
 
 `delete()` unregisters the calling handle's handler and removes the broker schedule, retained ticks, manual runs, run state, and consumer, including leftovers without a definition. Repeated deletion is safe; cleanup failures reject and can be retried. Other handles keep their local handlers but only recover consumers when the shared definition exists. A later `create()` with the same ID can be served by those handles. An older binary can still recreate a consumer during a rolling update; repeat deletion after it stops.
 

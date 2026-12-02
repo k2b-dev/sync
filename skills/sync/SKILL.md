@@ -63,6 +63,7 @@ await connection.drain();                              // then the caller's conn
 - Ephemeral watch behind history → one `resync_required` event, then the iterator ends.
 - `sync.drain()` timeout → handler signals abort, unfinished deliveries are naked for other pods.
 - Errors to catch by name: `ResourceDriftError`, `PayloadTooLargeError`, `ObjectTooLargeError`, `BatchSubmitError` (has `accepted`/`duplicates`), `StaleDeliveryError`, `SnapshotOverflowError`.
+- Scheduler weekdays accept Sunday as `0` or `7`, including lists, ascending ranges and steps. Sync normalizes only weekday fields containing a value or range endpoint of `7` for NATS and keeps the original stored cron. Descending ranges and malformed segments throw `SyncUsageError` before writes. `get()`/`list()` return invalid stored definitions with `configurationError` and no `nextRunAt`, so callers can correct or delete them without losing the rest of the list.
 
 ## Diagnostics
 

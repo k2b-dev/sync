@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { assertValidTimeZone, nextCronTimestamp } from "../src/cron.ts";
+import { assertValidTimeZone, nextCronTimestamp, normalizeCronForBroker } from "../src/cron.ts";
 
 const at = (iso: string): number => new Date(iso).getTime();
 
@@ -21,10 +21,25 @@ describe("cron parsing", () => {
     expect(nextCronTimestamp("0 0 * * */7", "UTC", at("2026-08-22T10:00:00Z"))).toBe(at("2026-08-23T00:00:00Z"));
   });
 
-  test.each(["7", "1-7", "0,7", "1-7/2", "7/2", "5-1"])("rejects unsupported weekday %s before provisioning", (weekday) => {
-    expect(() => nextCronTimestamp(`0 3 * * ${weekday}`, "UTC", at("2026-08-22T10:00:00Z"))).toThrow(
-      "expected 0-6; Sunday is 0",
-    );
+  test.each(["7", "1-7", "0,7", "1-7/2", "7/2", "5-7", "5-7/2", "7,0,7"])("weekday %s includes Sunday", (weekday) => {
+    expect(nextCronTimestamp(`0 3 * * ${weekday}`, "UTC", at("2026-08-22T10:00:00Z"))).toBe(at("2026-08-23T03:00:00Z"));
+  });
+
+  test("range steps expand before Sunday seven is normalized", () => {
+    expect(nextCronTimestamp("0 3 * * 6-7/2", "UTC", at("2026-08-22T10:00:00Z"))).toBe(at("2026-08-29T03:00:00Z"));
+    expect(nextCronTimestamp("0 3 * * 1-7/2", "UTC", at("2026-08-24T10:00:00Z"))).toBe(at("2026-08-26T03:00:00Z"));
+  });
+
+  test("broker normalization changes only weekday fields containing Sunday seven", () => {
+    expect(normalizeCronForBroker(" 0\t 3 * * 5-7/2  ")).toBe(" 0\t 3 * * 0,5  ");
+    expect(normalizeCronForBroker("0 3 * * 07,0")).toBe("0 3 * * 0");
+    for (const cron of [" 0\t 3 * * 0-6  ", "0 3 * * */7", "0 3 * * 1-6/7", "0 3 * * *"]) {
+      expect(normalizeCronForBroker(cron)).toBe(cron);
+    }
+  });
+
+  test.each(["0 3 * * 5-1", "0 3 * * 1-5-7", "*/2/3 * * * *", "1-5-7 * * * *"])("rejects malformed or descending segments in %s", (cron) => {
+    expect(() => nextCronTimestamp(cron, "UTC", at("2026-08-22T10:00:00Z"))).toThrow();
   });
 
   test("rejects malformed numerics instead of coercing them", () => {

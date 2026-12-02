@@ -286,9 +286,9 @@ await cron.process({ concurrency: 4 }); // serial per schedule while its consume
 await cron.runNow({ id: "cleanup", requestId: "manual-1" }); // durably accepted
 ```
 
-Weekdays use `0` (Sunday) through `6` (Saturday), matching NATS. Use `0 3 * * 0` for Sunday at 03:00 and `0 3 * * 0-6` for every day. Ranges must ascend; for Friday through Sunday, use `0,5-6`. Weekday `7`, including lists and ranges such as `1-7`, rejects with `SyncUsageError` before schedule state is written. Earlier versions accepted it locally but failed during broker provisioning; correct the expression and retry `create()`.
+Weekdays use `0` or `7` for Sunday and `1` through `6` for Monday through Saturday. Sync expands ascending ranges and steps before mapping `7` to `0`: `5-7` means Friday through Sunday, `1-7/2` means Monday, Wednesday, Friday and Sunday, and `0,7` is one day. Only weekday fields containing a value or range endpoint of `7` are rewritten for NATS; other expressions retain their exact text. Stored definitions and inspection keep the original cron expression. Descending ranges and malformed segments such as `1-5-7` or `*/2/3` throw `SyncUsageError` before schedule state is written.
 
-If an earlier failed `create()` left an invalid definition, `get()` and `list()` can now reject when reading it. Call `create()` with the same ID and a corrected expression, or `delete({ id })` to remove it.
+`get()` and `list()` also return definitions left by earlier failed creates. A definition whose cron or time zone cannot be evaluated has `configurationError` and no `nextRunAt`; other entries remain available. Call `create()` with the same ID and corrected configuration, or `delete({ id })` to remove it.
 
 `misfire: "latest"` coalesces ticks that accumulated during downtime and executes only the newest retained slot — the newest accepted slot is never lost. `runNow` returning means the run is durably accepted, not that it started or finished; repeating a `requestId` deduplicates within the 120 s duplicate window (like every other idempotency key in v6).
 

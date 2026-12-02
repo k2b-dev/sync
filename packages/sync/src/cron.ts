@@ -66,7 +66,9 @@ const asInt = (value: string, fieldName: string): number => {
 };
 
 const parseSegment = (segment: string, min: number, max: number, fieldName: string): number[] => {
-  const [base, stepRaw] = segment.split("/");
+  const stepParts = segment.split("/");
+  if (stepParts.length > 2) throw new Error(`invalid ${fieldName} step: ${segment}`);
+  const [base, stepRaw] = stepParts;
   const step = stepRaw === undefined ? 1 : asInt(stepRaw, `${fieldName} step`);
   if (step <= 0) throw new Error(`invalid ${fieldName} step: ${segment}`);
 
@@ -77,7 +79,9 @@ const parseSegment = (segment: string, min: number, max: number, fieldName: stri
 
   if (resolvedBase !== "*") {
     if (resolvedBase.includes("-")) {
-      const [a, b] = resolvedBase.split("-");
+      const rangeParts = resolvedBase.split("-");
+      if (rangeParts.length !== 2) throw new Error(`invalid ${fieldName} range: ${segment}`);
+      const [a, b] = rangeParts;
       if (a === undefined || b === undefined) throw new Error(`invalid ${fieldName} range: ${segment}`);
       start = asInt(a, fieldName);
       end = asInt(b, fieldName);
@@ -88,7 +92,7 @@ const parseSegment = (segment: string, min: number, max: number, fieldName: stri
   }
 
   if (start < min || start > max || end < min || end > max || start > end) {
-    const hint = fieldName === "day-of-week" ? " (expected 0-6; Sunday is 0; ranges must be ascending)" : "";
+    const hint = fieldName === "day-of-week" ? " (expected 0-7; Sunday is 0 or 7; ranges must be ascending)" : "";
     throw new Error(`out-of-range ${fieldName}: ${segment}${hint}`);
   }
 
@@ -104,7 +108,7 @@ const parseField = (raw: string, min: number, max: number, fieldName: string): C
     const trimmed = segment.trim();
     if (!trimmed) throw new Error(`invalid ${fieldName} field: "${raw}"`);
     for (const v of parseSegment(trimmed, min, max, fieldName)) {
-      values.add(v);
+      values.add(fieldName === "day-of-week" && v === 7 ? 0 : v);
     }
   }
   if (values.size === 0) throw new Error(`invalid ${fieldName} field: "${raw}"`);
@@ -143,7 +147,7 @@ const parseCron = (raw: string): CronSpec => {
     hour: parseField(hourRaw, 0, 23, "hour"),
     dayOfMonth: parseField(dayOfMonthRaw, 1, 31, "day-of-month"),
     month: parseField(monthRaw, 1, 12, "month"),
-    dayOfWeek: parseField(dayOfWeekRaw, 0, 6, "day-of-week"),
+    dayOfWeek: parseField(dayOfWeekRaw, 0, 7, "day-of-week"),
   };
   assertReachableDay(spec, raw);
   parsedCronCache.set(raw, spec);
@@ -229,6 +233,18 @@ const matchesCron = (spec: CronSpec, timestampMs: number, tz: string): boolean =
 // ==========================
 // Public API
 // ==========================
+
+/** Preserve the caller's text unless Sunday seven requires a broker-compatible weekday set. */
+export const normalizeCronForBroker = (cron: string): string => {
+  const spec = parseCron(cron);
+  const weekday = cron.trim().split(/\s+/)[4];
+  const hasSeven = weekday?.split(",").some((segment) =>
+    segment.split("/")[0]?.split("-").some((value) => Number(value) === 7),
+  );
+  if (!hasSeven) return cron;
+  const normalized = [...spec.dayOfWeek.values].toSorted((a, b) => a - b).join(",");
+  return cron.replace(/\S+(\s*)$/, `${normalized}$1`);
+};
 
 export const nextCronTimestamp = (cron: string, tz: string, afterTimestampMs: number): number => {
   const spec = parseCron(cron);

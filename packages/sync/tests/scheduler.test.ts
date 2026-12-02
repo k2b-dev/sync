@@ -5,6 +5,8 @@ import { createSync } from "../src/sync.ts";
 import type { Sync } from "../src/sync.ts";
 import type { ScheduleContext } from "../src/scheduler.ts";
 import { SyncUsageError } from "../src/errors.ts";
+import { Kvm } from "@nats-io/kv";
+import { resourceIdentity, streamName, subjectRoot, subjectToken } from "../src/naming.ts";
 import { connectToCluster, uniqueName } from "./cluster.ts";
 import { cleanupNamespaces, testNamespace, waitFor } from "./helpers.ts";
 
@@ -45,15 +47,30 @@ afterAll(async () => {
 });
 
 describe("scheduler definitions", () => {
-  test.each(["7", "1-7", "0,7", "1-7/2", "7/2", "5-1"])("rejects weekday %s locally without changing definitions", async (weekday) => {
-    const scheduler = sync.scheduler({ id: `weekday-${weekday.replaceAll(/\W/g, "-")}` });
-    const invalid = { id: "sunday", cron: `0 3 * * ${weekday}`, timezone: "UTC", process: async () => {} };
+  test.each(["0 3 * * 5-1", "0 3 * * 1-5-7", "*/2/3 * * * *", "1-5-7 * * * *"])("rejects invalid %s without changing definitions", async (cron) => {
+    const scheduler = sync.scheduler({ id: `invalid-${cron.replaceAll(/\W/g, "-")}` });
+    const invalid = { id: "sunday", cron, timezone: "UTC", process: async () => {} };
     await expect(scheduler.create(invalid)).rejects.toBeInstanceOf(SyncUsageError);
-    await expect(scheduler.create(invalid)).rejects.toThrow("expected 0-6; Sunday is 0");
     expect(await scheduler.get({ id: "sunday" })).toBeNull();
     await scheduler.create({ ...invalid, cron: "0 3 * * 0" });
     await expect(scheduler.create(invalid)).rejects.toBeInstanceOf(SyncUsageError);
     expect((await scheduler.get({ id: "sunday" }))?.cron).toBe("0 3 * * 0");
+  });
+
+  test.each([
+    ["7", "0"], ["1-7", "0,1,2,3,4,5,6"], ["5-7", "0,5,6"],
+    ["0,7", "0"], ["7,0,7", "0"], ["1-7/2", "0,1,3,5"],
+    ["5-7/2", "0,5"], ["6-7/2", "6"], ["7/2", "0"], ["0-7/2", "0,2,4,6"],
+  ])("normalizes weekday %s to %s only in the broker clock", async (weekday, normalized) => {
+    const id = `normalized-${weekday.replaceAll(/\W/g, "-")}`;
+    const scheduler = sync.scheduler({ id });
+    const cron = `0 3 * * ${weekday}`;
+    await scheduler.create({ id: "sunday", cron, timezone: "UTC", process: async () => {} });
+    expect((await scheduler.get({ id: "sunday" }))?.cron).toBe(cron);
+    const identity = resourceIdentity(namespace, "scheduler", id);
+    const manager = await jetstreamManager(nc);
+    const stored = await manager.streams.getMessage(streamName(identity), { last_by_subj: `${subjectRoot(identity)}.sched.${subjectToken("sunday", "schedule id")}` });
+    expect(stored.header.get("Nats-Schedule")).toBe(`0 0 3 * * ${normalized}`);
   });
 
   test.each(["0", "0-6", "0,5-6", "1-6/2", "*/7"])("provisions broker-supported weekday %s", async (weekday) => {
@@ -61,6 +78,43 @@ describe("scheduler definitions", () => {
     const cron = `0 3 * * ${weekday}`;
     expect(await scheduler.create({ id: "supported", cron, timezone: "UTC", process: async () => {} })).toEqual({ created: true, updated: false });
     expect((await scheduler.get({ id: "supported" }))?.cron).toBe(cron);
+    const identity = resourceIdentity(namespace, "scheduler", `supported-${weekday.replaceAll(/\W/g, "-")}`);
+    const manager = await jetstreamManager(nc);
+    const stored = await manager.streams.getMessage(streamName(identity), { last_by_subj: `${subjectRoot(identity)}.sched.${subjectToken("supported", "schedule id")}` });
+    expect(stored.header.get("Nats-Schedule")).toBe(`0 ${cron}`);
+  });
+
+  test("legacy Sunday-seven and malformed definitions cannot poison inspection or recovery", async () => {
+    const scheduler = sync.scheduler({ id: "legacy" });
+    const definition = { cron: "0 3 * * 0", timezone: "UTC", process: async () => {} };
+    await scheduler.create({ id: "valid", ...definition });
+    const identity = resourceIdentity(namespace, "scheduler", "legacy");
+    const store = await new Kvm(nc).open(`S6_SK_${identity.hash}`);
+    const legacy = [["sunday", "0 3 * * 7"], ["bad-range", "0 3 * * 1-5-7"], ["bad-step", "*/2/3 * * * *"]] as const;
+    for (const [id, cron] of legacy) {
+      await store.put(`def.${subjectToken(id, "schedule id")}`, JSON.stringify({
+        id, cron, timezone: "UTC", misfire: "latest",
+        createdAt: "2026-08-22T10:00:00Z", updatedAt: "2026-08-22T10:00:00Z",
+      }));
+    }
+    const listed = await scheduler.list();
+    expect(listed.map((entry) => entry.id)).toEqual(["bad-range", "bad-step", "sunday", "valid"]);
+    expect(listed.find((entry) => entry.id === "valid")?.nextRunAt).toBeInstanceOf(Date);
+    for (const [id] of legacy) {
+      const info = await scheduler.get({ id });
+      expect(info?.id).toBe(id);
+      if (id === "sunday") expect(info?.nextRunAt).toBeInstanceOf(Date);
+      else {
+        expect(info?.nextRunAt).toBeUndefined();
+        expect(info).toHaveProperty("configurationError", expect.any(String));
+      }
+      expect(await scheduler.create({ id, ...definition })).toEqual({ created: false, updated: true });
+      const corrected = await scheduler.get({ id });
+      expect(corrected?.nextRunAt).toBeInstanceOf(Date);
+      expect(corrected).not.toHaveProperty("configurationError");
+      expect(await scheduler.delete({ id })).toBeTrue();
+    }
+    expect((await scheduler.list()).map((entry) => entry.id)).toEqual(["valid"]);
   });
 
   test("create validates cron and timezone and reports created/updated", async () => {
