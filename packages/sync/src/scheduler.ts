@@ -2,7 +2,7 @@ import { AckPolicy, DeliverPolicy, DiscardPolicy, JetStreamApiCodes, JetStreamAp
 import type { JsMsg, StoredMsg } from "@nats-io/jetstream";
 import { headers as natsHeaders } from "@nats-io/nats-core";
 import type { KV } from "@nats-io/kv";
-import { assertValidTimeZone, nextCronTimestamp } from "./cron.ts";
+import { assertValidTimeZone, nextCronTimestamp, normalizeCronForBroker } from "./cron.ts";
 import { decodeJson, encodeJson } from "./codec.ts";
 import type { JsonValue } from "./codec.ts";
 import { confirmedAck, emitRun, runPullLoop, settleSuccess } from "./consume.ts";
@@ -53,7 +53,7 @@ export type ScheduleContext = {
 
 export type ScheduleDefinition = {
   id: string;
-  /** Standard five-field cron: minute hour day month weekday. */
+  /** Five-field cron: minute hour day month weekday (0-7, Sunday is 0 or 7; ascending ranges). */
   cron: string;
   timezone?: string;
   misfire?: "latest" | "all";
@@ -66,7 +66,10 @@ export type ScheduleInfo = {
   cron: string;
   timezone: string;
   misfire: "latest" | "all";
-  nextRunAt: Date;
+  /** Omitted if a stored definition's cron or time zone cannot be evaluated. */
+  nextRunAt?: Date;
+  /** Per-definition validation failure; get/list still return the stored definition. */
+  configurationError?: string;
   runNumber: number;
   failureCount: number;
   /** Message of the most recent terminally failed run; cleared by the next success. */
@@ -91,6 +94,7 @@ export type Scheduler = {
    * when its definition is already absent. Returns whether a definition existed.
    * Cleanup failures reject; retry to finish. A concurrent update can reject
    * with ConflictError and must be retried if deletion is still intended.
+   * In-flight writes retry the original revision within the NATS API timeout.
    */
   delete(input: { id: string }): Promise<boolean>;
   /**
@@ -317,7 +321,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
         msgID: `sched.${subjectToken(record.id, "schedule id")}.${revision}.${attempt}`,
         schedule: {
           // NATS uses six-field cron; Sync's public contract stays five-field.
-          specification: { cron: `0 ${record.cron}` },
+          specification: { cron: `0 ${normalizeCronForBroker(record.cron)}` },
           target: tickSubject(record.id),
           timezone: record.timezone,
           rollup: "sub",
@@ -475,11 +479,25 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     const run = await readState(runKey(input.id));
     const existing = await loadDef(input.id, true);
     if (existing !== null) {
-      try { await store.purge(defKey(input.id), { previousSeq: existing.revision }); }
-      catch (error) {
-        if (!isCasConflict(error)) throw error;
-        if (await loadDef(input.id, true) !== null) {
-          throw new ConflictError(`${label}: schedule ${input.id} changed during delete; retry delete`);
+      const deadline = performance.now() + (ctx.jsm.getOptions().timeout ?? 0);
+      for (;;) {
+        try {
+          await store.purge(defKey(input.id), { previousSeq: existing.revision });
+          break;
+        } catch (error) {
+          if (!isCasConflict(error)) throw error;
+          const head = await loadDef(input.id, true);
+          if (head === null) break; // Another delete finished the same work.
+          if (head.revision !== existing.revision) {
+            throw new ConflictError(`${label}: schedule ${input.id} changed during delete; retry delete`);
+          }
+          // NATS can reject a second conditional write before the first one
+          // commits. Retry only our original revision, within the API timeout;
+          // never adopt a concurrent update or recreation for deletion.
+          if (performance.now() >= deadline) {
+            throw new ConflictError(`${label}: schedule ${input.id} is contended; retry delete`);
+          }
+          await Bun.sleep(25);
         }
       }
     }
@@ -528,12 +546,17 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
 
   const toInfo = async (record: DefRecord): Promise<ScheduleInfo> => {
     const run = await loadRun(record.id);
+    let nextRunAt: Date | undefined;
+    let configurationError: string | undefined;
+    try { nextRunAt = new Date(nextCronTimestamp(record.cron, record.timezone, Date.now())); }
+    catch (error) { configurationError = asError(error).message; }
     return {
       id: record.id,
       cron: record.cron,
       timezone: record.timezone,
       misfire: record.misfire,
-      nextRunAt: new Date(nextCronTimestamp(record.cron, record.timezone, Date.now())),
+      ...(nextRunAt !== undefined ? { nextRunAt } : {}),
+      ...(configurationError !== undefined ? { configurationError } : {}),
       runNumber: run.runNumber,
       failureCount: run.failureCount,
       ...(run.lastError !== undefined ? { lastError: run.lastError } : {}),

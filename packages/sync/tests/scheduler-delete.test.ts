@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { headers } from "@nats-io/nats-core";
+import type { Payload } from "@nats-io/nats-core";
 import { JetStreamApiError, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { createSync } from "../src/sync.ts";
 import * as consumption from "../src/consume.ts";
@@ -7,6 +8,8 @@ import type { SyncEvent } from "../src/events.ts";
 import { consumerName, resourceIdentity, streamName, subjectRoot, subjectToken } from "../src/naming.ts";
 import { connectToCluster } from "./cluster.ts";
 import { cleanupNamespaces, testNamespace, waitFor } from "./helpers.ts";
+
+const requestText = (payload: Payload | undefined): string => typeof payload === "string" ? payload : new TextDecoder().decode(payload);
 
 const withReplicas = async (run: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>) => {
   const f = await fixture();
@@ -53,7 +56,7 @@ const waitForDefinitionChecks = async (f: Awaited<ReturnType<typeof fixture>>, i
   const request = nc.request.bind(nc);
   let reads = 0;
   nc.request = async (target, payload, options) => {
-    if (target.includes(".STREAM.MSG.GET.KV_") && new TextDecoder().decode(payload).includes(`.def.${subjectToken("task", "schedule id")}`)) reads += 1;
+    if (target.includes(".STREAM.MSG.GET.KV_") && requestText(payload).includes(`.def.${subjectToken("task", "schedule id")}`)) reads += 1;
     return request(target, payload, options);
   };
   try { await waitFor(() => reads >= 2); }
@@ -80,7 +83,7 @@ describe("idempotent scheduler deletion across replicas", () => {
       let injected = false;
       let confirmations = 0;
       nc.request = async (target, payload, options) => {
-        if (target === `$JS.API.STREAM.MSG.GET.${bucket}` && new TextDecoder().decode(payload).includes(key)) confirmations += 1;
+        if (target === `$JS.API.STREAM.MSG.GET.${bucket}` && requestText(payload).includes(key)) confirmations += 1;
         const response = await request(target, payload, options);
         if (!injected && target === `$JS.API.DIRECT.GET.${bucket}.${key}`) {
           injected = true;
@@ -717,7 +720,7 @@ describe("idempotent scheduler deletion across replicas", () => {
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     nc.request = async (target, payload, options) => {
-      if (target === `$JS.API.STREAM.PURGE.${f.stream}` && JSON.parse(new TextDecoder().decode(payload)).filter === schedule) {
+      if (target === `$JS.API.STREAM.PURGE.${f.stream}` && JSON.parse(requestText(payload)).filter === schedule) {
         entered.resolve(); await release.promise;
       }
       return request(target, payload, options);
@@ -762,6 +765,53 @@ describe("idempotent scheduler deletion across replicas", () => {
     }), 30_000);
   }
 
+  test("delete retries an in-flight CAS refusal only while its definition revision is unchanged", () => withReplicas(async (f) => {
+    await f.a.create(f.definition);
+    const nc = f.connections[0]!;
+    const request = nc.request.bind(nc);
+    const key = `$KV.S6_SK_${resourceIdentity(f.namespace, "scheduler", "shared").hash}.def.${subjectToken("task", "schedule id")}`;
+    let purges = 0;
+    nc.request = async (target, payload, options) => {
+      if (target === key && options?.headers?.get("KV-Operation") === "PURGE") {
+        purges += 1;
+        if (purges === 1) {
+          // NATS rejects a second conditional write before the first one
+          // commits. A leader read can still return our original revision.
+          throw new JetStreamApiError({ code: 400, err_code: 10164, description: "wrong last sequence" });
+        }
+      }
+      return request(target, payload, options);
+    };
+    try {
+      expect(await f.a.delete({ id: "task" })).toBe(true);
+      expect(purges).toBe(2);
+    } finally { nc.request = request; }
+    expect(await f.b.get({ id: "task" })).toBeNull();
+  }), 30_000);
+
+  test("delete stops retrying unchanged contention at the NATS API timeout", () => withReplicas(async (f) => {
+    await f.a.create(f.definition);
+    const nc = f.connections[0]!;
+    const request = nc.request.bind(nc);
+    const key = `$KV.S6_SK_${resourceIdentity(f.namespace, "scheduler", "shared").hash}.def.${subjectToken("task", "schedule id")}`;
+    const now = performance.now.bind(performance);
+    let clock: ReturnType<typeof spyOn> | undefined;
+    let purges = 0;
+    nc.request = async (target, payload, options) => {
+      if (target === key && options?.headers?.get("KV-Operation") === "PURGE") {
+        purges += 1;
+        clock ??= spyOn(performance, "now").mockImplementation(() => now() + (f.jsm.getOptions().timeout ?? 0));
+        throw new JetStreamApiError({ code: 400, err_code: 10164, description: "wrong last sequence" });
+      }
+      return request(target, payload, options);
+    };
+    try {
+      await expect(f.a.delete({ id: "task" })).rejects.toMatchObject({ name: "ConflictError", message: "scheduler shared: schedule task is contended; retry delete" });
+      expect(purges).toBe(1);
+    } finally { nc.request = request; clock?.mockRestore(); }
+    expect(await f.b.get({ id: "task" })).not.toBeNull();
+  }), 30_000);
+
   test("concurrent deletes finish cleanup and deleting never-created IDs adds no KV entries", () => withReplicas(async (f) => {
     await f.a.create(f.definition);
     const worker = await f.a.process();
@@ -783,11 +833,11 @@ describe("idempotent scheduler deletion across replicas", () => {
         return requests[index]!(target, payload, options);
       };
     });
-    const deleting = Promise.all([f.a.delete({ id: "task" }), f.b.delete({ id: "task" })]);
+    const deleting = Promise.allSettled([f.a.delete({ id: "task" }), f.b.delete({ id: "task" })]);
     try {
       await entered.promise;
       release.resolve();
-      expect(await deleting).toEqual([true, true]);
+      expect(await deleting).toEqual([{ status: "fulfilled", value: true }, { status: "fulfilled", value: true }]);
     } finally {
       release.resolve(); await deleting;
       f.connections.forEach((nc, index) => { nc.request = requests[index]!; });
@@ -838,7 +888,7 @@ describe("idempotent scheduler deletion across replicas", () => {
       };
       nc.request = async (subject, payload, options) => {
         if (!failed && stage !== "definition" && subject === `$JS.API.STREAM.PURGE.${f.stream}` &&
-            JSON.parse(new TextDecoder().decode(payload)).filter === filter) {
+            JSON.parse(requestText(payload)).filter === filter) {
           failed = true;
           throw new Error("cleanup interrupted");
         }
@@ -871,7 +921,7 @@ describe("idempotent scheduler deletion across replicas", () => {
         const response = await request(subject, payload, options);
         if (!interrupted && (stage === "definition"
           ? subject === `$KV.S6_SK_${identity.hash}.def.${token}` && options?.headers?.get("KV-Operation") === "PURGE"
-          : subject === `$JS.API.STREAM.PURGE.${f.stream}` && JSON.parse(new TextDecoder().decode(payload)).filter === `${subjectRoot(identity)}.tick.${token}`)) {
+          : subject === `$JS.API.STREAM.PURGE.${f.stream}` && JSON.parse(requestText(payload)).filter === `${subjectRoot(identity)}.tick.${token}`)) {
           interrupted = true;
           throw new Error("purge reply lost");
         }

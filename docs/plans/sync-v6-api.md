@@ -743,7 +743,8 @@ type ScheduleInfo = {
   cron: string;
   timezone: string;
   misfire: "latest" | "all";
-  nextRunAt: Date;
+  nextRunAt?: Date; // omitted when configurationError is present
+  configurationError?: string; // invalid stored cron/time zone; inspection remains usable
   runNumber: number;
   failureCount: number;
   handlerAvailable: boolean;
@@ -754,7 +755,7 @@ type Scheduler = {
   ready(): Promise<void>;
   create(config: {
     id: string;
-    cron: string; // standard five-field cron: minute hour day month weekday
+    cron: string; // five fields: minute hour day month weekday; Sunday is 0 or 7
     timezone?: string;
     misfire?: "latest" | "all"; // default "latest"
     meta?: Record<string, JsonValue>;
@@ -776,7 +777,14 @@ Sync sets generated schedule-message TTL to `never`; the declared work-stream
 retention, not NATS' short schedule default, bounds accepted ticks.
 
 Sync validates the public five-field cron and prefixes a zero-second field for
-NATS' six-field schedule expression. Sync does not expose sub-minute schedules
+NATS' six-field schedule expression. Weekday `7` means Sunday, including lists,
+ascending ranges and steps: ranges expand before `7` maps to `0`. Only weekday
+segments containing a value or range endpoint of `7` are rewritten for NATS;
+stored cron text and other expressions stay unchanged. Descending ranges and
+malformed segments reject with `SyncUsageError` before writes. Stored invalid
+definitions remain inspectable with `configurationError` and no `nextRunAt`,
+allowing corrected creation or deletion without blocking other entries.
+Sync does not expose sub-minute schedules
 in v6. This preserves the established Cloud contract while still delegating the
 clock to NATS.
 

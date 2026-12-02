@@ -277,14 +277,18 @@ await s.create({
 await s.process({ concurrency?, signal? }); // serves locally created schedules; serial while the consumer stays intact
 await s.runNow({ id, requestId }); // → { runId }; durably accepted; requestId dedupes within the 120s window
 await s.awaitRun({ id, runId, timeoutMs? }); // { completed, error? } — wait for terminal settlement
-await s.get({ id });               // ScheduleInfo | null: cron, timezone, misfire, nextRunAt, runNumber,
+await s.get({ id });               // ScheduleInfo | null: cron, timezone, misfire, nextRunAt?, configurationError?, runNumber,
                                    // failureCount, lastError?, lastRunId?, lastCompletedAt?, createdAt,
                                    // updatedAt, handlerAvailable (process-local)
 await s.list();
 await s.delete({ id });            // boolean: whether a definition existed; always cleans the schedule's broker state
 ```
 
-`delete()` unregisters the calling handle's handler and removes the broker schedule, retained ticks, manual runs, run state, and consumer, including leftovers without a definition. Repeated deletion is safe; cleanup failures reject and can be retried. Other handles keep their local handlers but only recover consumers when the shared definition exists. A later `create()` with the same ID can be served by those handles. An older binary can still recreate a consumer during a rolling update; repeat deletion after it stops.
+Cron weekdays are `0-7`; `0` and `7` both mean Sunday. Ascending ranges and steps expand before Sunday normalization: `5-7` is Friday through Sunday, `1-7/2` is Monday, Wednesday, Friday and Sunday, and `0,7` is Sunday once. Sync rewrites only weekday segments whose values or range endpoints contain `7` for NATS, preserving the original stored cron and every other expression's exact text. Descending ranges and malformed segments (`1-5-7`, `*/2/3`) throw `SyncUsageError` before writes.
+
+`get()` and `list()` remain usable with invalid stored definitions. Such an entry has `configurationError` and omits `nextRunAt`; correct it with `create()` using the same ID, or remove it with `delete()`. Valid entries still have `nextRunAt`.
+
+`delete()` unregisters the calling handle's handler and removes the broker schedule, retained ticks, manual runs, run state, and consumer, including leftovers without a definition. Repeated deletion is safe; cleanup failures reject and can be retried. Concurrent deletes retry transient contention on the original revision within the NATS API timeout. A newer definition is preserved and rejects the deletion with `ConflictError`. Other handles keep their local handlers but only recover consumers when the shared definition exists. A later `create()` with the same ID can be served by those handles. An older binary can still recreate a consumer during a rolling update; repeat deletion after it stops.
 
 Running handlers may finish and write history after deletion, overlapping a recreated definition; drain all replicas first when recreation needs empty history. Concurrent deletion and consumer recovery may redeliver work or reset a pause, so handlers stay idempotent and pause is reapplied after lifecycle changes. A conflicting create or delete can reject with `ConflictError`; retry creation only if the schedule is still wanted, or retry deletion if removal is still intended. Deletion does not reset the 120 s request-ID duplicate window.
 
