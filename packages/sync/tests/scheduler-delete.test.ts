@@ -1,6 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { headers } from "@nats-io/nats-core";
 import { JetStreamApiError, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { createSync } from "../src/sync.ts";
+import * as consumption from "../src/consume.ts";
 import type { SyncEvent } from "../src/events.ts";
 import { consumerName, resourceIdentity, streamName, subjectRoot, subjectToken } from "../src/naming.ts";
 import { connectToCluster } from "./cluster.ts";
@@ -55,10 +57,54 @@ const waitForDefinitionChecks = async (f: Awaited<ReturnType<typeof fixture>>, i
     return request(target, payload, options);
   };
   try { await waitFor(() => reads >= 2); }
+  catch (error) {
+    const count = await f.consumers();
+    if (count > 0) throw new Error(`deleted schedule still has ${count} consumer(s) after recovery; expected 0`);
+    throw error;
+  }
   finally { nc.request = request; }
 };
 
 describe("idempotent scheduler deletion across replicas", () => {
+  for (const recreate of [false, true]) {
+    test(`a stale missing direct read cannot terminate an accepted ${recreate ? "recreated" : "new"} run`, () => withReplicas(async (f) => {
+      let runs = 0;
+      if (recreate) { await f.a.create(f.definition); await f.a.delete({ id: "task" }); }
+      await f.a.create({ ...f.definition, process: async () => { runs += 1; } });
+      await f.a.process();
+      await waitFor(async () => (await f.consumers()) === 1);
+      const nc = f.connections[0]!;
+      const request = nc.request.bind(nc);
+      const bucket = `KV_S6_SK_${resourceIdentity(f.namespace, "scheduler", "shared").hash}`;
+      const key = `$KV.${bucket.slice(3)}.def.${subjectToken("task", "schedule id")}`;
+      let injected = false;
+      let confirmations = 0;
+      nc.request = async (target, payload, options) => {
+        if (target === `$JS.API.STREAM.MSG.GET.${bucket}` && new TextDecoder().decode(payload).includes(key)) confirmations += 1;
+        const response = await request(target, payload, options);
+        if (!injected && target === `$JS.API.DIRECT.GET.${bucket}.${key}`) {
+          injected = true;
+          return new Proxy(response, {
+            get: (message, property, receiver) => property === "headers" ? headers(404, "Message Not Found") : Reflect.get(message, property, receiver),
+          });
+        }
+        return response;
+      };
+      try {
+        const first = await f.b.runNow({ id: "task", requestId: "stale-read" });
+        await waitFor(() => injected);
+        expect(await f.b.awaitRun({ id: "task", runId: first.runId, timeoutMs: 2_000 })).toEqual({ completed: true });
+        expect(runs).toBe(1);
+        const afterConfirmation = confirmations;
+        expect(afterConfirmation).toBeGreaterThanOrEqual(1);
+        const next = await f.b.runNow({ id: "task", requestId: "healthy-read" });
+        expect(await f.b.awaitRun({ id: "task", runId: next.runId, timeoutMs: 2_000 })).toEqual({ completed: true });
+        expect(runs).toBe(2);
+        expect(confirmations).toBe(afterConfirmation);
+      } finally { nc.request = request; }
+    }), 30_000);
+  }
+
   test("startup still rejects an existing consumer's delivery drift", () => withReplicas(async (f) => {
     await f.a.create(f.definition);
     const worker = await f.a.process();
@@ -188,31 +234,33 @@ describe("idempotent scheduler deletion across replicas", () => {
       .toThrow("different config");
   }), 30_000);
 
-  test("same-handle recreation keeps serving while the previous loop is finishing provisioning", () => withReplicas(async (f) => {
-    await f.a.create(f.definition);
-    const nc = f.connections[0]!;
-    const request = nc.request.bind(nc);
-    const entered = Promise.withResolvers<void>();
+  test("same-handle recreation reattaches after the previous pull loop exits", () => withReplicas(async (f) => {
+    const runPullLoop = consumption.runPullLoop;
+    const exited = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    let intercepted = false;
-    nc.request = async (target, payload, options) => {
-      if (!intercepted && target.includes(`.CONSUMER.DURABLE.CREATE.${f.stream}.`)) {
-        intercepted = true; entered.resolve(); await release.promise;
-      }
-      return request(target, payload, options);
-    };
-    const worker = await f.a.process();
+    let loops = 0;
+    // Keep the real broker loop, but hold its completion promise so create
+    // deterministically lands between loop exit and served-entry cleanup.
+    const loop = spyOn(consumption, "runPullLoop").mockImplementation(async (...args) => {
+      const first = ++loops === 1;
+      await runPullLoop(...args);
+      if (first) { exited.resolve(); await release.promise; }
+    });
     let runs = 0;
     try {
-      await entered.promise;
+      await f.a.create(f.definition);
+      await f.a.process();
+      await waitFor(async () => (await f.consumers()) === 1);
       await f.a.delete({ id: "task" });
+      await exited.promise;
       await f.a.create({ ...f.definition, process: async () => { runs += 1; } });
+      expect(loops).toBe(1);
       release.resolve();
-      const receipt = await f.a.runNow({ id: "task", requestId: "same-loop-recreation" });
-      expect(await f.a.awaitRun({ id: "task", runId: receipt.runId, timeoutMs: 3_000 })).toEqual({ completed: true });
-      await worker.drain();
+      const receipt = await f.a.runNow({ id: "task", requestId: "reattached-loop" });
+      expect(await f.a.awaitRun({ id: "task", runId: receipt.runId, timeoutMs: 2_000 })).toEqual({ completed: true });
+      expect(loops).toBe(2);
       expect(runs).toBe(1);
-    } finally { release.resolve(); nc.request = request; }
+    } finally { release.resolve(); loop.mockRestore(); }
   }), 30_000);
 
   test("starting a stale handle after remote deletion neither provisions nor repeatedly deletes a consumer", () => withReplicas(async (f) => {
@@ -610,11 +658,21 @@ describe("idempotent scheduler deletion across replicas", () => {
 
   test("an outstanding pull on a departing handle returns recreated work", () => withReplicas(async (f) => {
     await f.a.create(f.definition);
+    const nc = f.connections[0]!;
+    const request = nc.request.bind(nc);
+    const publish = nc.publish.bind(nc);
+    // Keep the tested pull open with real broker heartbeats rather than
+    // requiring lifecycle operations to finish inside the normal 1.5 s poll.
+    nc.publish = (target, payload, options) => {
+      if (target === `$JS.API.CONSUMER.MSG.NEXT.${f.stream}.${f.durable}`) {
+        const pull = JSON.parse(typeof payload === "string" ? payload : new TextDecoder().decode(payload));
+        return publish(target, JSON.stringify({ ...pull, expires: 30_000_000_000 }), options);
+      }
+      return publish(target, payload, options);
+    };
     await f.a.process();
     await waitFor(async () => (await f.consumers()) === 1);
     await waitFor(async () => (await f.jsm.consumers.info(f.stream, f.durable)).num_waiting > 0);
-    const nc = f.connections[0]!;
-    const request = nc.request.bind(nc);
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const settlements = f.connections[1]!.subscribe("$JS.ACK.>");
@@ -641,7 +699,7 @@ describe("idempotent scheduler deletion across replicas", () => {
       await f.b.process();
       expect(await f.b.awaitRun({ id: "task", runId: receipt.runId, timeoutMs: 3_000 })).toEqual({ completed: true });
       expect(runs).toBe(1);
-    } finally { release.resolve(); await deleting; nc.request = request; settlements.unsubscribe(); await settled; }
+    } finally { release.resolve(); await deleting; nc.request = request; nc.publish = publish; settlements.unsubscribe(); await settled; }
   }), 30_000);
 
   test("deletion clears a real broker tick arriving after its cutoff and before clock removal", () => withReplicas(async (f) => {
@@ -699,7 +757,6 @@ describe("idempotent scheduler deletion across replicas", () => {
         expect(await result).toMatchObject({ name: "NotFoundError" });
         // Stream INFO can briefly retain the old local consumer count after
         // consumer INFO has confirmed removal of the clustered assignment.
-        await waitFor(async () => (await f.consumers()) === 0);
         await waitFor(async () => (await f.consumers()) === 0);
       } finally { release.resolve(); await result; nc.request = request; }
     }), 30_000);

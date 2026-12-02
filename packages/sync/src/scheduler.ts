@@ -255,8 +255,8 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
       return data === null ? null : { record: decodeJson<DefRecord>(data), revision };
     }
     const store = await getKv();
-    // Admission/deletion decisions need the leader; ordinary inspection keeps
-    // the existing follower-readable KV path.
+    // Direct reads serve inspection and fast execution checks. Confirm a
+    // missing result with the leader before any destructive decision.
     for (let attempt = 0; ; attempt++) {
       try {
         const entry = await store.get(defKey(id));
@@ -571,7 +571,8 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
 
   const handleTick = async (scheduleId: string, msg: JsMsg, signal: AbortSignal): Promise<void> => {
     const definition = registry.get(scheduleId);
-    const existing = await loadDef(scheduleId, definition === undefined);
+    let existing = await loadDef(scheduleId, definition === undefined);
+    if (existing === null && definition !== undefined) existing = await loadDef(scheduleId, true);
     if (existing === null) {
       msg.term();
       return;

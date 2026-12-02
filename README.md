@@ -282,7 +282,7 @@ await cron.create({
   },
 });
 
-await cron.process({ concurrency: 4 }); // runs of one schedule never overlap
+await cron.process({ concurrency: 4 }); // serial per schedule while its consumer stays intact
 await cron.runNow({ id: "cleanup", requestId: "manual-1" }); // durably accepted
 ```
 
@@ -292,9 +292,13 @@ await cron.runNow({ id: "cleanup", requestId: "manual-1" }); // durably accepted
 
 `delete({ id })` removes the calling handle's handler, cancels the broker schedule, and removes its retained ticks, manual runs, run state, and consumer. Cleanup is idempotent even when the definition is already missing; the boolean result only reports whether a definition existed. Cleanup failures reject so the caller can retry. Other handles retain their local handlers but do not recreate a consumer while the shared definition is absent. A later `create()` with the same ID can be served by those handles. During a rolling update, an older replica may still recreate a consumer; repeat `delete()` after that replica stops to remove it.
 
-Deletion does not interrupt a running handler, which can finish and write run history after cleanup. Drain workers on all replicas before deletion if recreation needs an empty history. Concurrent deletion and consumer recovery can redeliver work or reset a consumer's pause; handlers must remain idempotent, and pause should be reapplied after lifecycle changes. A conflicting create or delete can reject with `ConflictError`; retry creation only if the schedule is still wanted, or retry deletion if removal is still intended. Deletion does not reset the 120 s `requestId` duplicate window; use a new request ID for a new run after recreation.
+Deletion does not interrupt a running handler, which can finish and write run history after cleanup. A recreated definition can start while a handler from its previous definition is still running. Drain workers on all replicas before deletion if recreation needs an empty history. Concurrent deletion and consumer recovery can redeliver work or reset a consumer's pause; handlers must remain idempotent, and pause should be reapplied after lifecycle changes. A conflicting create or delete can reject with `ConflictError`; retry creation only if the schedule is still wanted, or retry deletion if removal is still intended. Deletion does not reset the 120 s `requestId` duplicate window; use a new request ID for a new run after recreation.
 
-A process that crashes between consumer creation and verification can leave an orphan consumer until recovery or another `delete()`. A `runNow()` racing deletion can be durably accepted and then removed without executing; coordinate these operations when every accepted run must execute. Provisioning and verification failures hold a local concurrency slot until that attempt finishes, including its retry backoff.
+A failed or timed-out `create()` can leave a broker clock; retry creation only if still wanted, or call `delete()` to remove it. Restricted NATS accounts need the `STREAM.MSG.GET` and `STREAM.MSG.DELETE` APIs as well as the existing scheduler permissions.
+
+A process that crashes between consumer creation and verification can leave an orphan consumer until recovery or another `delete()`. A `runNow()` racing deletion can be durably accepted and then removed without executing, or outlive deletion and execute after recreation; coordinate these operations when every accepted run must execute. Provisioning and verification failures hold a local concurrency slot until that attempt finishes, including its retry backoff.
+
+Consumer resets restart delivery-attempt counting, so `maxAttempts` does not cap attempts across lifecycle resets. Concurrent recreation can retain ticks from the preceding definition; serialize lifecycle operations when that history must not carry over. If deletion fails after a tick purge, the consumer can skip retained work until a successful repeated delete resets it; finish cleanup before relying on recreated workers.
 
 ## Mutex
 
