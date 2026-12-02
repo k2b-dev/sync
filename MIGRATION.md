@@ -1,6 +1,6 @@
 # Migrating @k2b/sync v6 → v7
 
-v7 changes the default size of queues and jobs and adds two opt-in controls for them. Three changes need attention when upgrading from 6.x to the current v7 API: the smaller default byte limit, the stricter `terminalRetentionMs`, and optional scheduler `nextRunAt` in 7.3. Everything else is additive.
+v7 changes the default size of queues and jobs and adds two opt-in controls for them. Changes that need attention when upgrading from 6.x are the smaller default byte limit, the stricter `terminalRetentionMs`, optional scheduler `nextRunAt` in 7.3, and the explicit snapshot failure cases described below. Other changes are additive.
 
 ## Scheduler inspection in 7.3
 
@@ -159,3 +159,9 @@ There is no v6 browser runtime. What to do instead:
 - [ ] Kill -9 a worker pod: its in-flight work redelivers after `ackWaitMs`.
 - [ ] Restart everything: accepted jobs, pump runs, and schedule ticks resume.
 - [ ] DLQ inspection/requeue wired into your ops tooling.
+
+## Ephemeral snapshots and delete markers in 7.3
+
+Handle `SnapshotSubjectLimitError` when a tenant exceeds 100,000 physical subjects (including retained markers, even with a narrower prefix), and `SnapshotTimeoutError` when a snapshot request or missing-value recovery times out. Retry a timed-out snapshot; split an oversized tenant or remove retained deleted subjects. `SnapshotOverflowError` still applies only to distinct decoded live entries beyond `maxEntries`. Healthy first-pass batches each keep the normal request timeout rather than sharing a total deadline.
+
+Ephemeral `delete()` now removes older revisions and writes an expiring DEL marker with the declaration marker TTL. Old permanent tombstones remain: operators should pause writers, inspect latest records through the leader, and purge only exact deleted/expired subjects and their history as described in the README. No new application grant is required. During a rolling upgrade, older replicas of the same ephemeral resource can still omit keys from snapshots and write permanent tombstones until every replica using that resource is upgraded. DIRECT.GET stale-value limitations remain tracked in [#24](https://github.com/k2b-dev/sync/issues/24).

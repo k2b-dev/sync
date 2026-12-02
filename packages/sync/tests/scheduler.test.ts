@@ -71,6 +71,7 @@ describe("scheduler definitions", () => {
     const identity = resourceIdentity(namespace, "scheduler", id);
     const manager = await jetstreamManager(nc);
     const stored = await manager.streams.getMessage(streamName(identity), { last_by_subj: `${subjectRoot(identity)}.sched.${subjectToken("sunday", "schedule id")}` });
+    if (stored === null) throw new Error("expected the broker clock");
     expect(stored.header.get("Nats-Schedule")).toBe(`0 0 3 * * ${normalized}`);
   });
 
@@ -82,6 +83,7 @@ describe("scheduler definitions", () => {
     const identity = resourceIdentity(namespace, "scheduler", `supported-${weekday.replaceAll(/\W/g, "-")}`);
     const manager = await jetstreamManager(nc);
     const stored = await manager.streams.getMessage(streamName(identity), { last_by_subj: `${subjectRoot(identity)}.sched.${subjectToken("supported", "schedule id")}` });
+    if (stored === null) throw new Error("expected the broker clock");
     expect(stored.header.get("Nats-Schedule")).toBe(`0 ${cron}`);
   });
 
@@ -94,6 +96,7 @@ describe("scheduler definitions", () => {
     const clock = await manager.streams.getMessage(streamName(identity), {
       last_by_subj: `${subjectRoot(identity)}.sched.${subjectToken("sunday", "schedule id")}`,
     });
+    if (clock === null) throw new Error("expected the broker clock");
     expect(clock.header.get("Nats-Schedule")).toBe("0 30 2 * * 0");
     expect(clock.header.get("Nats-Schedule-Time-Zone")).toBe("Europe/Berlin");
     expect((await scheduler.get({ id: "sunday" }))?.timezone).toBe("Europe/Berlin");
@@ -179,6 +182,7 @@ describe("scheduler definitions", () => {
     const clock = await manager.streams.getMessage(streamName(identity), {
       last_by_subj: `${subjectRoot(identity)}.sched.${subjectToken("sunday", "schedule id")}`,
     });
+    if (clock === null) throw new Error("expected the broker clock");
     expect(clock.header.get("Nats-Schedule")).toBe("0 0 3 * * 0");
   });
 
@@ -365,7 +369,7 @@ describe("scheduler execution", () => {
       }
       if (!tickSeen) await Bun.sleep(1_000);
     }
-    expect(tickSeen).toBe(true);
+    expect(tickSeen).toBeTrue();
     // A worker starting later processes the offline tick.
     const worker = await scheduler.process();
     await waitFor(() => executed.length >= 1, 15_000);

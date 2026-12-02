@@ -62,7 +62,7 @@ await connection.drain();                              // then the caller's conn
 - Topic cursor below retention → `RetentionGapError` (re-snapshot); cursor from another topic → `CursorMismatchError`. On a shared topic the window is shared: persist `head()` (read before `latestCursor({ tenantId })`) as the tenant's cursor once its events are applied, so idle tenants do not fall below the window.
 - Ephemeral watch behind history → one `resync_required` event, then the iterator ends.
 - `sync.drain()` timeout → handler signals abort, unfinished deliveries are naked for other pods.
-- Errors to catch by name: `ResourceDriftError`, `PayloadTooLargeError`, `ObjectTooLargeError`, `BatchSubmitError` (has `accepted`/`duplicates`), `StaleDeliveryError`, `SnapshotOverflowError`.
+- Errors to catch by name: `ResourceDriftError`, `PayloadTooLargeError`, `ObjectTooLargeError`, `BatchSubmitError` (has `accepted`/`duplicates`), `StaleDeliveryError`, `SnapshotOverflowError` (live entry bound), `SnapshotSubjectLimitError` (more than 100,000 physical tenant subjects), `SnapshotTimeoutError` (request or missing-value recovery timed out; retry).
 - Scheduler weekdays accept Sunday as `0` or `7`, including lists, ascending ranges and steps. Sync normalizes only weekday segments containing a value or range endpoint of `7` for NATS and keeps the original stored cron. Descending ranges and malformed segments throw `SyncUsageError` before writes. `get()`/`list()` return invalid stored definitions with `configurationError` and no `nextRunAt`, so callers can correct or delete them without losing the rest of the list.
 
 ## Diagnostics

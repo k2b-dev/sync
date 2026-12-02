@@ -1,7 +1,9 @@
 import type { KV } from "@nats-io/kv";
+import { JetStreamApiError } from "@nats-io/jetstream";
+import type { ApiError, StreamInfo } from "@nats-io/jetstream";
 import { decodeJson, encodeJson } from "./codec.ts";
-import { kvCasPut, kvPut } from "./kv.ts";
-import { CursorMismatchError, SnapshotOverflowError, asError } from "./errors.ts";
+import { kvCasPut, kvDelete, kvPut } from "./kv.ts";
+import { CursorMismatchError, SnapshotOverflowError, SnapshotSubjectLimitError, SnapshotTimeoutError, asError } from "./errors.ts";
 import { assertName, assertSubjectLength, decodeSubjectToken, kvBucketName, resourceIdentity, subjectToken } from "./naming.ts";
 import { ensureKv, toStorageType } from "./resources.ts";
 import type { ProvisionContext } from "./resources.ts";
@@ -20,7 +22,7 @@ export type EphemeralConfig = {
   ttlMs: number;
   /** Revisions kept per key. Default 1. */
   history?: number;
-  /** Bounded snapshot size. Default 10_000. */
+  /** Maximum distinct live entries per snapshot. Default 10_000. */
   maxEntries?: number;
   maxValueBytes?: number;
   replicas?: number;
@@ -77,6 +79,7 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
   const replicas = config.replicas ?? runtime.defaults.replicas;
   const storage = toStorageType(runtime.defaults.storage);
   const bucket = kvBucketName(identity);
+  const markerTTL = Math.max(config.ttlMs, 1_000);
   const label = `ephemeral ${config.id}`;
 
   let kv: KV | null = null;
@@ -93,7 +96,7 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
         replicas,
         storage,
         // Expiry markers must outlive watch resume windows; tie them to the TTL.
-        markerTTL: Math.max(config.ttlMs, 1_000),
+        markerTTL,
       });
     },
     summary: async (ctx: ProvisionContext) => {
@@ -196,7 +199,7 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     const rawKey = kvKey(tenantId, input.key);
     const entry = await store.get(rawKey);
     if (entry === null || entry.operation !== "PUT") return false;
-    await store.delete(rawKey);
+    await kvDelete(await runtime.context(), bucket, rawKey, `${ttlSeconds(markerTTL)}s`);
     return true;
   };
 
@@ -204,35 +207,92 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     runtime.assertActive();
     const tenantId = input.tenantId ?? DEFAULT_TENANT;
     const store = await getKv();
-    const status = await store.status();
+    const ctx = await runtime.context();
+    const options = ctx.jsm.getOptions();
+    const timeoutMs = options.timeout ?? 5_000;
+    const bounded = async <V>(operation: () => Promise<V>, until = performance.now() + timeoutMs): Promise<V> => {
+      const remaining = until - performance.now();
+      if (remaining <= 0) throw new SnapshotTimeoutError(label);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      // Register first: the raw request has its full normal timeout, so this
+      // budget consistently wins rather than leaking a NATS TimeoutError.
+      const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new SnapshotTimeoutError(label)), remaining);
+      });
+      try { return await Promise.race([expired, operation()]); }
+      finally { clearTimeout(timer); }
+    };
+    const status = await bounded(() => store.status());
     const revision = String(status.streamInfo.state.last_seq);
-    const keys = await store.keys(tenantFilter(tenantId));
-    const rawKeys: string[] = [];
-    for await (const rawKey of keys) {
+    const subjectPrefix = `$KV.${bucket}.`;
+    const indexedKeys = async (until?: number): Promise<Set<string>> => {
+      // The physical subject index is read under the leader store lock. Never
+      // page it: movement between pages can omit a continuously live key.
+      const response = await bounded(() => runtime.nc.request(
+        `${options.apiPrefix ?? "$JS.API"}.STREAM.INFO.KV_${bucket}`,
+        JSON.stringify({ subjects_filter: `${subjectPrefix}${tenantFilter(tenantId)}`, offset: 0 }),
+        { timeout: timeoutMs },
+      ), until);
+      const page = response.json<{ state: StreamInfo["state"]; total?: number; error?: ApiError }>();
+      if (page.error !== undefined) throw new JetStreamApiError(page.error);
+      const subjects = Object.keys(page.state.subjects ?? {});
+      const total = page.total ?? subjects.length;
+      if (total > 100_000) throw new SnapshotSubjectLimitError(label, total);
+      return new Set(subjects.map((subject) => subject.slice(subjectPrefix.length)));
+    };
+    const rawKeys = [...await indexedKeys()].filter((rawKey) => {
       const key = decodeKvKey(rawKey);
-      if (key === null) continue;
-      if (input.prefix !== undefined && !key.startsWith(input.prefix)) continue;
-      rawKeys.push(rawKey);
-      // Bound the snapshot before fetching any values.
-      if (rawKeys.length > maxEntries) throw new SnapshotOverflowError(label, maxEntries);
-    }
-    const entries: EphemeralEntry<T>[] = [];
-    const chunkSize = 32;
-    for (let i = 0; i < rawKeys.length; i += chunkSize) {
-      const chunk = rawKeys.slice(i, i + chunkSize);
-      const fetched = await Promise.all(chunk.map((rawKey) => store.get(rawKey)));
-      for (let j = 0; j < chunk.length; j++) {
+      return key !== null && (input.prefix === undefined || key.startsWith(input.prefix));
+    });
+    const entries = new Map<string, EphemeralEntry<T>>();
+    const missing = new Set<string>();
+    const readChunk = async (keys: string[], until?: number): Promise<void> => {
+      const fetched = await bounded(() => Promise.all(keys.map((rawKey) => store.get(rawKey))), until);
+      for (let j = 0; j < keys.length; j++) {
+        const rawKey = keys[j]!;
         const entry = fetched[j];
-        if (entry === null || entry === undefined || entry.operation !== "PUT") continue;
+        if (entry === null || entry === undefined) {
+          missing.add(rawKey);
+          continue;
+        }
+        missing.delete(rawKey);
+        if (entry.operation !== "PUT" || entry.value.length === 0) continue;
         try {
-          entries.push(toEntry(chunk[j]!, decodeJson<T>(entry.value), entry.revision, entry.created, null));
+          entries.set(rawKey, toEntry(rawKey, decodeJson<T>(entry.value), entry.revision, entry.created, null));
         } catch (error) {
-          // One corrupt value must not poison every snapshot.
           runtime.events.emit({ type: "handler_error", resource: config.id, kind: "ephemeral", error: asError(error).message });
+        }
+        if (entries.size > maxEntries) throw new SnapshotOverflowError(label, maxEntries);
+      }
+    };
+    // Healthy first-pass batches each keep the normal request timeout. Large
+    // snapshots must not fail just because their total duration exceeds it.
+    for (let i = 0; i < rawKeys.length; i += 32) await readChunk(rawKeys.slice(i, i + 32));
+    if (missing.size > 0) {
+      const deadline = performance.now() + timeoutMs;
+      let recheckAt = performance.now() + 100;
+      const recheck = async (): Promise<void> => {
+        if (performance.now() < recheckAt) return;
+        const current = await indexedKeys(deadline);
+        // Leader absence is authoritative even before the budget expires.
+        for (const rawKey of missing) if (!current.has(rawKey)) missing.delete(rawKey);
+        recheckAt = performance.now() + 100;
+      };
+      while (missing.size > 0) {
+        await recheck();
+        if (missing.size === 0) break;
+        await bounded(() => new Promise<void>((resolve) => setTimeout(resolve, 25)), deadline);
+        const pending = [...missing];
+        for (let i = 0; i < pending.length; i += 32) {
+          // Recheck between batches too, so many vanished keys do not postpone
+          // authoritative omission until an entire retry round has finished.
+          await recheck();
+          const chunk = pending.slice(i, i + 32).filter((rawKey) => missing.has(rawKey));
+          if (chunk.length > 0) await readChunk(chunk, deadline);
         }
       }
     }
-    return { entries, revision };
+    return { entries: [...entries.values()], revision };
   };
 
   async function* watchIterator(input: {

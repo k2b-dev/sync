@@ -45,6 +45,15 @@ export const kvPut = (
   options: KvPublishOptions = {},
 ): Promise<number> => publish(ctx, bucket, key, bytes, undefined, options);
 
+/** Finite delete marker; remove older custom-TTL revisions so none can reappear. */
+export const kvDelete = async (ctx: ProvisionContext, bucket: string, key: string, ttl: string): Promise<void> => {
+  const hdrs = natsHeaders();
+  hdrs.set("KV-Operation", "DEL");
+  hdrs.set("Nats-TTL", ttl);
+  hdrs.set("Nats-Rollup", "sub");
+  await ctx.js.publish(`$KV.${bucket}.${key}`, new Uint8Array(), { headers: hdrs });
+};
+
 /** CAS put; returns the new revision, or null on a lost expected-sequence race. */
 export const kvCasPut = async (
   ctx: ProvisionContext,
