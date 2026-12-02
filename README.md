@@ -284,7 +284,9 @@ await cron.process({ concurrency: 4 }); // runs of one schedule never overlap
 await cron.runNow({ id: "cleanup", requestId: "manual-1" }); // durably accepted
 ```
 
-`misfire: "latest"` coalesces ticks that accumulated during downtime and executes only the newest retained slot — the newest accepted slot is never lost. `runNow` returning means the run is durably accepted, not that it started or finished; repeating a `requestId` deduplicates within the 120 s duplicate window (like every other idempotency key in v6). `delete()` cancels the broker schedule and drops its retained ticks; a later `create()` starts fresh.
+`misfire: "latest"` coalesces ticks that accumulated during downtime and executes only the newest retained slot — the newest accepted slot is never lost. `runNow` returning means the run is durably accepted, not that it started or finished; repeating a `requestId` deduplicates within the 120 s duplicate window (like every other idempotency key in v6).
+
+`delete({ id })` removes the calling handle's handler, cancels the broker schedule, and removes its retained ticks, manual runs, run state, and consumer. Cleanup is idempotent even when the definition is already missing; the boolean result only reports whether a definition existed. Cleanup failures reject so the caller can retry. Other handles retain their local handlers but do not recreate a consumer while the shared definition is absent. A later `create()` with the same ID starts fresh and can be served by those handles. During a rolling update, an older replica may still recreate a consumer; repeat `delete()` after that replica stops to remove it.
 
 ## Mutex
 

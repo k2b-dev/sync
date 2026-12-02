@@ -281,10 +281,12 @@ await s.get({ id });               // ScheduleInfo | null: cron, timezone, misfi
                                    // failureCount, lastError?, lastRunId?, lastCompletedAt?, createdAt,
                                    // updatedAt, handlerAvailable (process-local)
 await s.list();
-await s.delete({ id });            // cancels the broker schedule and drops its retained ticks
+await s.delete({ id });            // boolean: whether a definition existed; always cleans the schedule's broker state
 ```
 
-The broker produces ticks while every app process is offline; a later `start()` executes them per misfire policy. Handler failure retries per `delivery`, then increments `failureCount` and drops the slot.
+`delete()` unregisters the calling handle's handler and removes the broker schedule, retained ticks, manual runs, run state, and consumer, including leftovers without a definition. Repeated deletion is safe; cleanup failures reject and can be retried. Other handles keep their local handlers but only recover consumers when the shared definition exists. A later `create()` with the same ID starts fresh, including when another handle serves it. An older binary can still recreate a consumer during a rolling update; repeat deletion after it stops.
+
+The broker produces ticks while every app process is offline; a later `process()` executes them per misfire policy. Handler failure retries per `delivery`, then increments `failureCount` and drops the slot.
 
 ## mutex
 
