@@ -779,7 +779,7 @@ retention, not NATS' short schedule default, bounds accepted ticks.
 Sync validates the public five-field cron and prefixes a zero-second field for
 NATS' six-field schedule expression. Weekday `7` means Sunday, including lists,
 ascending ranges and steps: ranges expand before `7` maps to `0`. Only weekday
-fields containing a value or range endpoint of `7` are rewritten for NATS;
+segments containing a value or range endpoint of `7` are rewritten for NATS;
 stored cron text and other expressions stay unchanged. Descending ranges and
 malformed segments reject with `SyncUsageError` before writes. Stored invalid
 definitions remain inspectable with `configurationError` and no `nextRunAt`,

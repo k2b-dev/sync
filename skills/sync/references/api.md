@@ -284,7 +284,7 @@ await s.list();
 await s.delete({ id });            // boolean: whether a definition existed; always cleans the schedule's broker state
 ```
 
-Cron weekdays are `0-7`; `0` and `7` both mean Sunday. Ascending ranges and steps expand before Sunday normalization: `5-7` is Friday through Sunday, `1-7/2` is Monday, Wednesday, Friday and Sunday, and `0,7` is Sunday once. Sync rewrites only weekday fields whose values or range endpoints contain `7` for NATS, preserving the original stored cron and every other expression's exact text. Descending ranges and malformed segments (`1-5-7`, `*/2/3`) throw `SyncUsageError` before writes.
+Cron weekdays are `0-7`; `0` and `7` both mean Sunday. Ascending ranges and steps expand before Sunday normalization: `5-7` is Friday through Sunday, `1-7/2` is Monday, Wednesday, Friday and Sunday, and `0,7` is Sunday once. Sync rewrites only weekday segments whose values or range endpoints contain `7` for NATS, preserving the original stored cron and every other expression's exact text. Descending ranges and malformed segments (`1-5-7`, `*/2/3`) throw `SyncUsageError` before writes.
 
 `get()` and `list()` remain usable with invalid stored definitions. Such an entry has `configurationError` and omits `nextRunAt`; correct it with `create()` using the same ID, or remove it with `delete()`. Valid entries still have `nextRunAt`.
 

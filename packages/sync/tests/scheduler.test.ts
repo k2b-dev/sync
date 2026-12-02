@@ -61,6 +61,7 @@ describe("scheduler definitions", () => {
     ["7", "0"], ["1-7", "0,1,2,3,4,5,6"], ["5-7", "0,5,6"],
     ["0,7", "0"], ["7,0,7", "0"], ["1-7/2", "0,1,3,5"],
     ["5-7/2", "0,5"], ["6-7/2", "6"], ["7/2", "0"], ["0-7/2", "0,2,4,6"],
+    ["*,7", "*,0"], ["2/2,7", "2/2,0"],
   ])("normalizes weekday %s to %s only in the broker clock", async (weekday, normalized) => {
     const id = `normalized-${weekday.replaceAll(/\W/g, "-")}`;
     const scheduler = sync.scheduler({ id });
@@ -114,8 +115,66 @@ describe("scheduler definitions", () => {
       expect(corrected).not.toHaveProperty("configurationError");
       expect(await scheduler.delete({ id })).toBeTrue();
     }
+    // Recovery must also work without first correcting the poisoned definition.
+    await store.put(`def.${subjectToken("delete-directly", "schedule id")}`, JSON.stringify({
+      id: "delete-directly", cron: "0 3 * * 1-5-7", timezone: "UTC", misfire: "latest",
+      createdAt: "2026-08-22T10:00:00Z", updatedAt: "2026-08-22T10:00:00Z",
+    }));
+    expect(await scheduler.delete({ id: "delete-directly" })).toBeTrue();
+    expect(await scheduler.get({ id: "delete-directly" })).toBeNull();
     expect((await scheduler.list()).map((entry) => entry.id)).toEqual(["valid"]);
   });
+
+  test("registering unchanged stored Sunday-seven text repairs the missing broker clock", async () => {
+    const schedulerId = "legacy-unchanged";
+    const scheduler = sync.scheduler({ id: schedulerId });
+    await scheduler.ready();
+    const identity = resourceIdentity(namespace, "scheduler", schedulerId);
+    const store = await new Kvm(nc).open(`S6_SK_${identity.hash}`);
+    const cron = "0 3 * * 7";
+    await store.put(`def.${subjectToken("sunday", "schedule id")}`, JSON.stringify({
+      id: "sunday", cron, timezone: "UTC", misfire: "latest",
+      createdAt: "2026-08-22T10:00:00Z", updatedAt: "2026-08-22T10:00:00Z",
+    }));
+    const manager = await jetstreamManager(nc);
+    expect((await manager.streams.info(streamName(identity))).state.messages).toBe(0);
+    const info = await scheduler.get({ id: "sunday" });
+    expect(info?.nextRunAt).toBeInstanceOf(Date);
+    expect(info).not.toHaveProperty("configurationError");
+    expect(await scheduler.create({ id: "sunday", cron, process: async () => {} })).toEqual({ created: false, updated: false });
+    const clock = await manager.streams.getMessage(streamName(identity), {
+      last_by_subj: `${subjectRoot(identity)}.sched.${subjectToken("sunday", "schedule id")}`,
+    });
+    expect(clock.header.get("Nats-Schedule")).toBe("0 0 3 * * 0");
+  });
+
+  test("a poisoned definition does not block workers, ticks, pause/resume or manual runs", async () => {
+    const schedulerId = "legacy-worker";
+    const scheduler = sync.scheduler({ id: schedulerId });
+    const runs: ScheduleContext[] = [];
+    for (const id of ["valid", "poisoned"]) {
+      await scheduler.create({ id, cron: "0 0 1 1 *", process: async (context) => { runs.push(context); } });
+    }
+    const identity = resourceIdentity(namespace, "scheduler", schedulerId);
+    const store = await new Kvm(nc).open(`S6_SK_${identity.hash}`);
+    await store.put(`def.${subjectToken("poisoned", "schedule id")}`, JSON.stringify({
+      id: "poisoned", cron: "0 3 * * 1-5-7", timezone: "UTC", misfire: "latest",
+      createdAt: "2026-08-22T10:00:00Z", updatedAt: "2026-08-22T10:00:00Z",
+    }));
+    const worker = await scheduler.process();
+    try {
+      for (const id of ["valid", "poisoned"]) {
+        expect((await scheduler.pause({ id })).paused).toBeTrue();
+        expect((await scheduler.resume({ id })).paused).toBeFalse();
+        await publishFakeTick(schedulerId, id);
+        await waitFor(() => runs.some((run) => run.scheduleId === id && run.trigger === "schedule"), 15_000);
+        const manual = await scheduler.runNow({ id, requestId: "beside-poison" });
+        expect(await scheduler.awaitRun({ id, runId: manual.runId, timeoutMs: 15_000 })).toEqual({ completed: true });
+        expect(runs.filter((run) => run.scheduleId === id).map((run) => run.trigger)).toEqual(["schedule", "manual"]);
+      }
+      expect((await scheduler.get({ id: "poisoned" }))?.configurationError).toEqual(expect.any(String));
+    } finally { await worker.drain(); }
+  }, 30_000);
 
   test("create validates cron and timezone and reports created/updated", async () => {
     const scheduler = sync.scheduler({ id: "defs" });
@@ -136,7 +195,9 @@ describe("scheduler definitions", () => {
     expect(info!.timezone).toBe("Europe/Berlin");
     expect(info!.misfire).toBe("latest");
     expect(info!.handlerAvailable).toBe(true);
-    expect(info!.nextRunAt.getTime()).toBeGreaterThan(Date.now());
+    const nextRunAt = info?.nextRunAt;
+    if (nextRunAt === undefined) throw new Error("valid schedule has no nextRunAt");
+    expect(nextRunAt.getTime()).toBeGreaterThan(Date.now());
     expect((await scheduler.list()).map((s) => s.id)).toContain("daily");
     expect(await scheduler.get({ id: "missing" })).toBeNull();
   });

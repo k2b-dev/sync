@@ -1,6 +1,12 @@
 # Migrating @k2b/sync v6 → v7
 
-v7 changes the default size of queues and jobs and adds two opt-in controls for them. Two changes can break an existing 6.x deployment: the smaller default byte limit and the stricter `terminalRetentionMs`. Everything else is additive.
+v7 changes the default size of queues and jobs and adds two opt-in controls for them. Three changes need attention when upgrading from 6.x to the current v7 API: the smaller default byte limit, the stricter `terminalRetentionMs`, and optional scheduler `nextRunAt` in 7.3. Everything else is additive.
+
+## Scheduler inspection in 7.3
+
+Scheduler `get()` and `list()` now return definitions whose cron or time zone cannot be evaluated, instead of rejecting the read. Their `nextRunAt` is now `nextRunAt?: Date`: callers must handle its absence and may read `configurationError` to explain the invalid configuration. Correct the definition with `create()` using the same ID, or remove it with `delete()`.
+
+Weekday `7` means Sunday and is normalized for NATS. An older failed create may have left a valid Sunday-seven definition without a broker clock. Inspection computes a Sunday `nextRunAt` and reports no `configurationError` for that record; retry `create()` with the same definition to publish the missing clock, even when it reports `{ created: false, updated: false }`.
 
 ## Smaller default stores
 
@@ -73,6 +79,7 @@ Constraints:
 
 - [ ] `sync.ready()` succeeds against your real cluster from every app, with no `ResourceDriftError` on `max_bytes` or `max_age`.
 - [ ] No job passes `terminalRetentionMs: 0`.
+- [ ] Scheduler `get()`/`list()` callers handle a missing `nextRunAt` and, when needed, display `configurationError`.
 - [ ] Explicit `retention` and `deadLetterRetention` fit the backlog you expect on every replica.
 - [ ] Producers of `whenFull: "reject"` queues and jobs handle `StoreFullError` and do not use `delayMs` or `at`.
 

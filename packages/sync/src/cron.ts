@@ -112,7 +112,7 @@ const parseField = (raw: string, min: number, max: number, fieldName: string): C
     }
   }
   if (values.size === 0) throw new Error(`invalid ${fieldName} field: "${raw}"`);
-  return { any: false, values };
+  return { any: raw.split(",").includes("*"), values };
 };
 
 /**
@@ -234,16 +234,21 @@ const matchesCron = (spec: CronSpec, timestampMs: number, tz: string): boolean =
 // Public API
 // ==========================
 
-/** Preserve the caller's text unless Sunday seven requires a broker-compatible weekday set. */
+/** Preserve every segment except those containing Sunday seven. */
 export const normalizeCronForBroker = (cron: string): string => {
-  const spec = parseCron(cron);
+  parseCron(cron);
   const weekday = cron.trim().split(/\s+/)[4];
-  const hasSeven = weekday?.split(",").some((segment) =>
-    segment.split("/")[0]?.split("-").some((value) => Number(value) === 7),
-  );
-  if (!hasSeven) return cron;
-  const normalized = [...spec.dayOfWeek.values].toSorted((a, b) => a - b).join(",");
-  return cron.replace(/\S+(\s*)$/, `${normalized}$1`);
+  if (weekday === undefined) return cron;
+  let changed = false;
+  const segments = weekday.split(",").flatMap((segment) => {
+    const hasSeven = segment.split("/")[0]?.split("-").some((value) => Number(value) === 7);
+    if (!hasSeven) return [segment];
+    changed = true;
+    return [...new Set(parseSegment(segment, 0, 7, "day-of-week").map((value) => value === 7 ? 0 : value))]
+      .toSorted((a, b) => a - b).map(String);
+  });
+  if (!changed) return cron;
+  return cron.replace(/\S+(\s*)$/, `${[...new Set(segments)].join(",")}$1`);
 };
 
 export const nextCronTimestamp = (cron: string, tz: string, afterTimestampMs: number): number => {
