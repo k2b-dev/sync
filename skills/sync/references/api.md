@@ -284,6 +284,8 @@ await s.list();
 await s.delete({ id });            // boolean: whether a definition existed; always cleans the schedule's broker state
 ```
 
+Cron weekdays are `0-6` (Sunday is `0`), with ascending ranges. Use `0,5-6` for Friday through Sunday. Weekday `7`, including a list or range containing it, throws `SyncUsageError` before schedule state is written. Correct the expression and retry `create()`; older versions failed later at broker provisioning.
+
 `delete()` unregisters the calling handle's handler and removes the broker schedule, retained ticks, manual runs, run state, and consumer, including leftovers without a definition. Repeated deletion is safe; cleanup failures reject and can be retried. Other handles keep their local handlers but only recover consumers when the shared definition exists. A later `create()` with the same ID can be served by those handles. An older binary can still recreate a consumer during a rolling update; repeat deletion after it stops.
 
 Running handlers may finish and write history after deletion, overlapping a recreated definition; drain all replicas first when recreation needs empty history. Concurrent deletion and consumer recovery may redeliver work or reset a pause, so handlers stay idempotent and pause is reapplied after lifecycle changes. A conflicting create or delete can reject with `ConflictError`; retry creation only if the schedule is still wanted, or retry deletion if removal is still intended. Deletion does not reset the 120 s request-ID duplicate window.

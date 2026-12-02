@@ -12,10 +12,19 @@ describe("cron parsing", () => {
     expect(nextCronTimestamp("0 0 * * 1-5", "UTC", at("2026-08-22T10:00:00Z"))).toBe(at("2026-08-24T00:00:00Z"));
   });
 
-  test("day-of-week 7 means Sunday and ranges may wrap", () => {
+  test("day-of-week uses the broker's Sunday-zero range", () => {
     // 2026-08-22 is a Saturday; next Sunday is the 23rd.
-    expect(nextCronTimestamp("0 0 * * 7", "UTC", at("2026-08-22T10:00:00Z"))).toBe(at("2026-08-23T00:00:00Z"));
-    expect(nextCronTimestamp("0 0 * * 5-7", "UTC", at("2026-08-24T10:00:00Z"))).toBe(at("2026-08-28T00:00:00Z"));
+    expect(nextCronTimestamp("0 0 * * 0", "UTC", at("2026-08-22T10:00:00Z"))).toBe(at("2026-08-23T00:00:00Z"));
+    expect(nextCronTimestamp("0 0 * * 0,5-6", "UTC", at("2026-08-24T10:00:00Z"))).toBe(at("2026-08-28T00:00:00Z"));
+    expect(nextCronTimestamp("0 0 * * 1-6/2", "UTC", at("2026-08-24T10:00:00Z"))).toBe(at("2026-08-26T00:00:00Z"));
+    // A step of seven is valid; it is not a weekday value of seven.
+    expect(nextCronTimestamp("0 0 * * */7", "UTC", at("2026-08-22T10:00:00Z"))).toBe(at("2026-08-23T00:00:00Z"));
+  });
+
+  test.each(["7", "1-7", "0,7", "1-7/2", "7/2", "5-1"])("rejects unsupported weekday %s before provisioning", (weekday) => {
+    expect(() => nextCronTimestamp(`0 3 * * ${weekday}`, "UTC", at("2026-08-22T10:00:00Z"))).toThrow(
+      "expected 0-6; Sunday is 0",
+    );
   });
 
   test("rejects malformed numerics instead of coercing them", () => {

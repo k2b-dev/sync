@@ -65,11 +65,6 @@ const asInt = (value: string, fieldName: string): number => {
   return Number(value);
 };
 
-const normalizeDow = (value: number): number => {
-  if (value === 7) return 0;
-  return value;
-};
-
 const parseSegment = (segment: string, min: number, max: number, fieldName: string): number[] => {
   const [base, stepRaw] = segment.split("/");
   const step = stepRaw === undefined ? 1 : asInt(stepRaw, `${fieldName} step`);
@@ -92,23 +87,9 @@ const parseSegment = (segment: string, min: number, max: number, fieldName: stri
     }
   }
 
-  if (fieldName === "day-of-week") {
-    const rawStart = start;
-    const rawEnd = end;
-    start = normalizeDow(start);
-    end = normalizeDow(end);
-
-    // Allow common cron notation like 1-7 (Mon-Sun), which wraps after normalization to 1-0.
-    if (rawStart !== rawEnd && start > end) {
-      const wrappedValues: number[] = [];
-      for (let v = start; v <= max; v += step) wrappedValues.push(v);
-      for (let v = min; v <= end; v += step) wrappedValues.push(v);
-      return wrappedValues;
-    }
-  }
-
   if (start < min || start > max || end < min || end > max || start > end) {
-    throw new Error(`out-of-range ${fieldName}: ${segment}`);
+    const hint = fieldName === "day-of-week" ? " (expected 0-6; Sunday is 0; ranges must be ascending)" : "";
+    throw new Error(`out-of-range ${fieldName}: ${segment}${hint}`);
   }
 
   const values: number[] = [];
@@ -123,7 +104,7 @@ const parseField = (raw: string, min: number, max: number, fieldName: string): C
     const trimmed = segment.trim();
     if (!trimmed) throw new Error(`invalid ${fieldName} field: "${raw}"`);
     for (const v of parseSegment(trimmed, min, max, fieldName)) {
-      values.add(fieldName === "day-of-week" ? normalizeDow(v) : v);
+      values.add(v);
     }
   }
   if (values.size === 0) throw new Error(`invalid ${fieldName} field: "${raw}"`);
@@ -162,7 +143,7 @@ const parseCron = (raw: string): CronSpec => {
     hour: parseField(hourRaw, 0, 23, "hour"),
     dayOfMonth: parseField(dayOfMonthRaw, 1, 31, "day-of-month"),
     month: parseField(monthRaw, 1, 12, "month"),
-    dayOfWeek: parseField(dayOfWeekRaw, 0, 7, "day-of-week"),
+    dayOfWeek: parseField(dayOfWeekRaw, 0, 6, "day-of-week"),
   };
   assertReachableDay(spec, raw);
   parsedCronCache.set(raw, spec);

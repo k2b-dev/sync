@@ -53,7 +53,7 @@ export type ScheduleContext = {
 
 export type ScheduleDefinition = {
   id: string;
-  /** Standard five-field cron: minute hour day month weekday. */
+  /** Five-field cron: minute hour day month weekday (0-6, Sunday is 0; ascending ranges). */
   cron: string;
   timezone?: string;
   misfire?: "latest" | "all";

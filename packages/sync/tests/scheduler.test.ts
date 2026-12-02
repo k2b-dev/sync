@@ -4,6 +4,7 @@ import type { NatsConnection } from "@nats-io/nats-core";
 import { createSync } from "../src/sync.ts";
 import type { Sync } from "../src/sync.ts";
 import type { ScheduleContext } from "../src/scheduler.ts";
+import { SyncUsageError } from "../src/errors.ts";
 import { connectToCluster, uniqueName } from "./cluster.ts";
 import { cleanupNamespaces, testNamespace, waitFor } from "./helpers.ts";
 
@@ -44,6 +45,24 @@ afterAll(async () => {
 });
 
 describe("scheduler definitions", () => {
+  test.each(["7", "1-7", "0,7", "1-7/2", "7/2", "5-1"])("rejects weekday %s locally without changing definitions", async (weekday) => {
+    const scheduler = sync.scheduler({ id: `weekday-${weekday.replaceAll(/\W/g, "-")}` });
+    const invalid = { id: "sunday", cron: `0 3 * * ${weekday}`, timezone: "UTC", process: async () => {} };
+    await expect(scheduler.create(invalid)).rejects.toBeInstanceOf(SyncUsageError);
+    await expect(scheduler.create(invalid)).rejects.toThrow("expected 0-6; Sunday is 0");
+    expect(await scheduler.get({ id: "sunday" })).toBeNull();
+    await scheduler.create({ ...invalid, cron: "0 3 * * 0" });
+    await expect(scheduler.create(invalid)).rejects.toBeInstanceOf(SyncUsageError);
+    expect((await scheduler.get({ id: "sunday" }))?.cron).toBe("0 3 * * 0");
+  });
+
+  test.each(["0", "0-6", "0,5-6", "1-6/2", "*/7"])("provisions broker-supported weekday %s", async (weekday) => {
+    const scheduler = sync.scheduler({ id: `supported-${weekday.replaceAll(/\W/g, "-")}` });
+    const cron = `0 3 * * ${weekday}`;
+    expect(await scheduler.create({ id: "supported", cron, timezone: "UTC", process: async () => {} })).toEqual({ created: true, updated: false });
+    expect((await scheduler.get({ id: "supported" }))?.cron).toBe(cron);
+  });
+
   test("create validates cron and timezone and reports created/updated", async () => {
     const scheduler = sync.scheduler({ id: "defs" });
     const first = await scheduler.create({ id: "daily", cron: "0 3 * * *", process: async () => {} });

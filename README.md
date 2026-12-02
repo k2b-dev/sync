@@ -286,6 +286,10 @@ await cron.process({ concurrency: 4 }); // serial per schedule while its consume
 await cron.runNow({ id: "cleanup", requestId: "manual-1" }); // durably accepted
 ```
 
+Weekdays use `0` (Sunday) through `6` (Saturday), matching NATS. Use `0 3 * * 0` for Sunday at 03:00 and `0 3 * * 0-6` for every day. Ranges must ascend; for Friday through Sunday, use `0,5-6`. Weekday `7`, including lists and ranges such as `1-7`, rejects with `SyncUsageError` before schedule state is written. Earlier versions accepted it locally but failed during broker provisioning; correct the expression and retry `create()`.
+
+If an earlier failed `create()` left an invalid definition, `get()` and `list()` can now reject when reading it. Call `create()` with the same ID and a corrected expression, or `delete({ id })` to remove it.
+
 `misfire: "latest"` coalesces ticks that accumulated during downtime and executes only the newest retained slot — the newest accepted slot is never lost. `runNow` returning means the run is durably accepted, not that it started or finished; repeating a `requestId` deduplicates within the 120 s duplicate window (like every other idempotency key in v6).
 
 ### Deletion and recovery
