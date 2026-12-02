@@ -124,6 +124,24 @@ export class SnapshotOverflowError extends SyncError {
   }
 }
 
+/** The tenant physical subject index exceeds one atomic NATS response page. */
+export class SnapshotSubjectLimitError extends SyncError {
+  readonly maxSubjects = 100_000;
+  readonly actualSubjects: number;
+
+  constructor(resource: string, actualSubjects: number) {
+    super(`${resource} snapshot has ${actualSubjects} physical tenant subjects, limit is 100000; split the tenant or remove retained subjects`);
+    this.actualSubjects = actualSubjects;
+  }
+}
+
+/** A snapshot could not safely read indexed values within the NATS API budget. */
+export class SnapshotTimeoutError extends SyncError {
+  constructor(resource: string) {
+    super(`${resource} snapshot could not resolve indexed values within the NATS API timeout; retry the snapshot`);
+  }
+}
+
 /** The API was called in a way its contract forbids (not a name/bounds problem). */
 export class SyncUsageError extends SyncError {}
 

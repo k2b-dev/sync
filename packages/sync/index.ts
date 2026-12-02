@@ -103,6 +103,8 @@ export {
   ResourceIdentityCollisionError,
   RetentionGapError,
   SnapshotOverflowError,
+  SnapshotSubjectLimitError,
+  SnapshotTimeoutError,
   StaleDeliveryError,
   StoreFullError,
   SyncError,
