@@ -6,8 +6,8 @@ import { assertValidTimeZone, nextCronTimestamp } from "./cron.ts";
 import { decodeJson, encodeJson } from "./codec.ts";
 import type { JsonValue } from "./codec.ts";
 import { confirmedAck, emitRun, runPullLoop, settleSuccess } from "./consume.ts";
-import { NotFoundError, SyncUsageError, asError } from "./errors.ts";
-import { kvReadAuthoritative } from "./kv.ts";
+import { ConflictError, NotFoundError, SyncUsageError, asError } from "./errors.ts";
+import { isCasConflict, kvReadAuthoritative } from "./kv.ts";
 import { assertName, consumerName, resourceIdentity, streamName, subjectRoot, subjectToken, decodeSubjectToken } from "./naming.ts";
 import { ensureConsumer, ensureKv, ensureStream, setConsumerPause, toStorageType } from "./resources.ts";
 import type { ProvisionContext } from "./resources.ts";
@@ -232,16 +232,33 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
   const defKey = (id: string): string => `def.${subjectToken(id, "schedule id")}`;
   const runKey = (id: string): string => `run.${subjectToken(id, "schedule id")}`;
 
-  const loadDef = async (id: string): Promise<{ record: DefRecord; revision: number } | null> => {
+  const readState = async (key: string) => {
     await getKv();
     const ctx = await runtime.context();
-    // Definition existence authorizes consumer creation. Read the leader,
-    // since a lagging direct-read follower can still report a deleted record.
+    for (let attempt = 0; ; attempt++) {
+      try { return await kvReadAuthoritative(ctx, bucket, key); }
+      catch (error) {
+        // A newly placed R3 bucket may not yet answer leader reads. One
+        // retry is bounded by the client's normal request timeout per read.
+        if (attempt > 0 || !/timeout|jetstream is not enabled|no responders/i.test(asError(error).message)) throw error;
+        await Bun.sleep(150);
+      }
+    }
+  };
+
+  const loadDef = async (id: string, authoritative = false): Promise<{ record: DefRecord; revision: number } | null> => {
+    if (authoritative) {
+      const { data, revision } = await readState(defKey(id));
+      return data === null ? null : { record: decodeJson<DefRecord>(data), revision };
+    }
+    const store = await getKv();
+    // Admission/deletion decisions need the leader; ordinary inspection keeps
+    // the existing follower-readable KV path.
     for (let attempt = 0; ; attempt++) {
       try {
-        const { data, revision } = await kvReadAuthoritative(ctx, bucket, defKey(id));
-        if (data === null) return null;
-        return { record: decodeJson<DefRecord>(data), revision };
+        const entry = await store.get(defKey(id));
+        if (entry === null || entry.operation !== "PUT") return null;
+        return { record: decodeJson<DefRecord>(entry.value), revision: entry.revision };
       } catch (error) {
         if (attempt >= 4 || !/no responders/i.test(asError(error).message)) throw error;
         await Bun.sleep(150);
@@ -284,12 +301,12 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
    * write wins, so a delayed publish of an older revision could otherwise
    * silently reinstate a stale schedule.
    */
-  const publishScheduleMessage = async (record: DefRecord, revision: number, attempt: number): Promise<void> => {
+  const publishScheduleMessage = async (record: DefRecord, revision: number, attempt: number): Promise<number> => {
     const ctx = await runtime.context();
     const hdrs = natsHeaders();
     // The schedule message must outlive the stream's tick retention.
     hdrs.set("Nats-TTL", "never");
-    await ctx.js.publish(
+    const ack = await ctx.js.publish(
       schedSubject(record.id),
       encodeJson(label, { scheduleId: record.id, trigger: "schedule", revision }, 16 * 1024),
       {
@@ -304,6 +321,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
         },
       },
     );
+    return ack.seq;
   };
 
   /**
@@ -317,11 +335,16 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     const subject = schedSubject(record.id);
     let current = { record, revision };
     for (let attempt = 0; attempt < 5; attempt++) {
-      await publishScheduleMessage(current.record, current.revision, attempt);
+      const publishedSequence = await publishScheduleMessage(current.record, current.revision, attempt);
       const last = await ctx.jsm.streams.getMessage(stream, { last_by_subj: subject }).catch(() => null);
       const retained = last === null ? -1 : (decodeJson<{ revision?: number }>(last.data).revision ?? -1);
-      const head = await loadDef(record.id);
-      if (head === null) return; // deleted concurrently — delete() cancels the schedule
+      const head = await loadDef(record.id, true);
+      if (head === null) {
+        // A publish can finish after deletion's cutoff. Remove only this
+        // publication, never a later create's schedule on the same subject.
+        await ctx.jsm.streams.deleteMessage(stream, publishedSequence);
+        throw new ConflictError(`${label}: schedule ${record.id} was deleted during create; retry create`);
+      }
       if (retained >= head.revision) return;
       current = head; // a newer definition exists or the rollup lost — publish the head
     }
@@ -403,18 +426,24 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
 
   const deleteScheduleConsumer = async (scheduleId: string): Promise<void> => {
     const ctx = await runtime.context();
-    try {
-      await ctx.jsm.consumers.delete(stream, consumerName(identity, scheduleId));
-    } catch (error) {
-      if (isConsumerMissing(error)) return;
-      // The broker may have applied a delete whose reply was lost. Confirm
-      // absence before treating an unknown transport outcome as success.
+    const deadline = performance.now() + (ctx.jsm.getOptions().timeout ?? 0);
+    for (;;) {
+      let failure: unknown;
       try {
-        await ctx.jsm.consumers.info(stream, consumerName(identity, scheduleId));
-      } catch (inspectionError) {
-        if (isConsumerMissing(inspectionError)) return;
+        await ctx.jsm.consumers.delete(stream, consumerName(identity, scheduleId));
+      } catch (error) {
+        failure = error;
       }
-      throw error;
+      // DELETE may miss an in-flight clustered assignment that INFO can
+      // already see, or its successful reply may be lost. Confirm absence.
+      try { await ctx.jsm.consumers.info(stream, consumerName(identity, scheduleId)); }
+      catch (error) {
+        if (isConsumerMissing(error)) return;
+        throw failure ?? error;
+      }
+      if (failure !== undefined && !isConsumerMissing(failure)) throw failure;
+      if (performance.now() >= deadline) throw failure ?? new Error(`${label}: consumer deletion was not confirmed`);
+      await Bun.sleep(25);
     }
   };
 
@@ -423,20 +452,37 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     await declaration.ready();
     const ctx = await runtime.context();
     const store = await getKv();
-    const existing = await loadDef(input.id);
+    // Bound every purge before reading the definition: a create that starts
+    // after an absent-definition read owns newer messages and must survive.
+    const cutoff = (await ctx.jsm.streams.info(stream)).state.last_seq + 1;
+    const run = await readState(runKey(input.id));
+    const existing = await loadDef(input.id, true);
+    const schedule = await ctx.jsm.streams.getMessage(stream, { last_by_subj: schedSubject(input.id) });
     registry.delete(input.id);
-    // Cancel the broker schedule, then remove definition and run state. The
-    // cancel must be published on a different subject than the schedule itself.
-    await ctx.js.publish(`${root}.cancel`, "", {
-      cancelSchedule: { scheduleSubject: schedSubject(input.id) },
-    });
-    await store.purge(defKey(input.id));
-    await store.purge(runKey(input.id));
+    if (existing !== null) {
+      try { await store.purge(defKey(input.id), { previousSeq: existing.revision }); }
+      catch (error) {
+        if (!isCasConflict(error)) throw error;
+        if (await loadDef(input.id, true) !== null) {
+          throw new ConflictError(`${label}: schedule ${input.id} changed during delete; retry delete`);
+        }
+      }
+    }
+    // Removing the retained schedule message stops its broker clock. Use
+    // sequence bounds, since cancelling by subject could cancel a new create.
+    if (schedule !== null && existing !== null && decodeJson<{ revision: number }>(schedule.data).revision <= existing.revision) {
+      await ctx.jsm.streams.deleteMessage(stream, schedule.seq);
+    }
+    await ctx.jsm.streams.purge(stream, { filter: schedSubject(input.id), seq: cutoff });
     // Drop retained ticks and manual runs: processed-ness lived in the deleted
     // consumer, so a later re-create must not resurrect old history.
-    await ctx.jsm.streams.purge(stream, { filter: tickSubject(input.id) });
-    await ctx.jsm.streams.purge(stream, { filter: manualSubject(input.id) });
-    await deleteScheduleConsumer(input.id);
+    await ctx.jsm.streams.purge(stream, { filter: tickSubject(input.id), seq: cutoff });
+    await ctx.jsm.streams.purge(stream, { filter: manualSubject(input.id), seq: cutoff });
+    if (run.data !== null) {
+      try { await store.purge(runKey(input.id), { previousSeq: run.revision }); }
+      catch (error) { if (!isCasConflict(error)) throw error; }
+    }
+    if (await loadDef(input.id, true) === null) await deleteScheduleConsumer(input.id);
     return existing !== null;
   };
 
@@ -630,30 +676,24 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     if (active.served.has(scheduleId) || active.wr.stopping) return;
     active.served.add(scheduleId);
     const durable = consumerName(identity, scheduleId);
+    let unverified = true;
     const setup = async (): Promise<void> => {
       await runPullLoop(
         active.wr,
         async () => {
           const ctx = await runtime.context();
+          // Keep this flag on ANY failed provisioning/verification attempt,
+          // even if the consumer now exists. Also preserves startup drift checks.
+          if (unverified) {
+            if (!await ensureDefinedScheduleConsumer(scheduleId)) return null;
+            unverified = false;
+          }
           try {
             return await ctx.js.consumers.get(stream, durable);
           } catch (error) {
             if (!isConsumerMissing(error)) throw error;
-            if (!registry.has(scheduleId)) return null;
-            // A local handler can outlive a remote delete. Only broker truth
-            // authorizes consumer recovery; keep the handler so a later
-            // create on any replica can resume execution.
-            if (await loadDef(scheduleId) === null) return null;
-            await ensureScheduleConsumer(scheduleId);
-            // A delete may have completed while consumer creation was in
-            // flight. Do not leave that late consumer behind. Re-read the
-            // definition rather than comparing revisions: a valid create
-            // with the same ID must survive too.
-            if (await loadDef(scheduleId) === null) {
-              await deleteScheduleConsumer(scheduleId);
-              return null;
-            }
-            return ctx.js.consumers.get(stream, durable);
+            unverified = true;
+            return null;
           }
         },
         async (msg, signal) => {
@@ -673,6 +713,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
           pollExpiresMs: 1_500,
         },
       );
+      if (unverified && await loadDef(scheduleId, true) === null) await deleteScheduleConsumer(scheduleId);
       active.served.delete(scheduleId);
     };
     setup().catch((error) => {
@@ -720,6 +761,22 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     });
   };
 
+  /** Shared guard for startup, recovery, pause and resume. */
+  const ensureDefinedScheduleConsumer = async (scheduleId: string): Promise<boolean> => {
+    if (await loadDef(scheduleId, true) === null) {
+      // A previous attempt may have created the consumer before verification
+      // failed; absence is also a cleanup obligation on the next attempt.
+      await deleteScheduleConsumer(scheduleId);
+      return false;
+    }
+    await ensureScheduleConsumer(scheduleId);
+    if (await loadDef(scheduleId, true) === null) {
+      await deleteScheduleConsumer(scheduleId);
+      return false;
+    }
+    return true;
+  };
+
   const awaitRun: Scheduler["awaitRun"] = async (input) => {
     runtime.assertActive();
     const deadline = Date.now() + (input.timeoutMs ?? 30_000);
@@ -735,9 +792,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
 
   const pause: Scheduler["pause"] = async (input) => {
     runtime.assertActive();
-    const existing = await loadDef(input.id);
-    if (existing === null) throw new NotFoundError(`schedule ${input.id} does not exist`);
-    await ensureScheduleConsumer(input.id);
+    if (!await ensureDefinedScheduleConsumer(input.id)) throw new NotFoundError(`schedule ${input.id} does not exist`);
     const ctx = await runtime.context();
     const until = new Date(Date.now() + (input.untilMs ?? 365 * 24 * 60 * 60 * 1_000));
     const result = await setConsumerPause(ctx.jsm, stream, consumerName(identity, input.id), until, Boolean(runtime.nc.info?.cluster));
@@ -746,9 +801,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
 
   const resume: Scheduler["resume"] = async (input) => {
     runtime.assertActive();
-    const existing = await loadDef(input.id);
-    if (existing === null) throw new NotFoundError(`schedule ${input.id} does not exist`);
-    await ensureScheduleConsumer(input.id);
+    if (!await ensureDefinedScheduleConsumer(input.id)) throw new NotFoundError(`schedule ${input.id} does not exist`);
     const ctx = await runtime.context();
     const result = await setConsumerPause(ctx.jsm, stream, consumerName(identity, input.id), new Date(0), Boolean(runtime.nc.info?.cluster));
     return { paused: result.paused };

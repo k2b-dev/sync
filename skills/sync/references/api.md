@@ -284,7 +284,9 @@ await s.list();
 await s.delete({ id });            // boolean: whether a definition existed; always cleans the schedule's broker state
 ```
 
-`delete()` unregisters the calling handle's handler and removes the broker schedule, retained ticks, manual runs, run state, and consumer, including leftovers without a definition. Repeated deletion is safe; cleanup failures reject and can be retried. Other handles keep their local handlers but only recover consumers when the shared definition exists. A later `create()` with the same ID starts fresh, including when another handle serves it. An older binary can still recreate a consumer during a rolling update; repeat deletion after it stops.
+`delete()` unregisters the calling handle's handler and removes the broker schedule, retained ticks, manual runs, run state, and consumer, including leftovers without a definition. Repeated deletion is safe; cleanup failures reject and can be retried. Other handles keep their local handlers but only recover consumers when the shared definition exists. A later `create()` with the same ID can be served by those handles. An older binary can still recreate a consumer during a rolling update; repeat deletion after it stops.
+
+Running handlers may finish and write history after deletion; drain all replicas first when recreation needs empty history. Concurrent deletion and consumer recovery may redeliver work or reset a pause, so handlers stay idempotent and pause is reapplied after lifecycle changes. A conflicting create or delete can reject with `ConflictError`; retry it. Deletion does not reset the 120 s request-ID duplicate window.
 
 The broker produces ticks while every app process is offline; a later `process()` executes them per misfire policy. Handler failure retries per `delivery`, then increments `failureCount` and drops the slot.
 

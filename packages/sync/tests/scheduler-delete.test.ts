@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { createSync } from "../src/sync.ts";
+import type { SyncEvent } from "../src/events.ts";
 import { consumerName, resourceIdentity, streamName, subjectRoot, subjectToken } from "../src/naming.ts";
 import { connectToCluster } from "./cluster.ts";
 import { cleanupNamespaces, testNamespace, waitFor } from "./helpers.ts";
@@ -25,7 +26,8 @@ const fixture = async () => {
     connectToCluster({ name: "scheduler-delete-a" }),
     connectToCluster({ name: "scheduler-delete-b" }),
   ]);
-  const syncs = connections.map((connection) => createSync({ connection, namespace, application: "tests" }));
+  const events: SyncEvent[] = [];
+  const syncs = connections.map((connection) => createSync({ connection, namespace, application: "tests", observe: (event) => { events.push(event); } }));
   const a = syncs[0]!.scheduler({ id: "shared" });
   const b = syncs[1]!.scheduler({ id: "shared" });
   const jsm = await jetstreamManager(connections[0]!);
@@ -33,13 +35,24 @@ const fixture = async () => {
   const stream = streamName(identity);
   const durable = consumerName(identity, "task");
   return {
-    namespace, connections, syncs, a, b, jsm, stream, durable,
+    namespace, connections, syncs, a, b, jsm, stream, durable, events,
     definition: { id: "task", cron: "0 0 1 1 *", process: async () => {} },
     consumers: async () => (await jsm.streams.info(stream)).state.consumer_count,
   };
 };
 
 describe("idempotent scheduler deletion across replicas", () => {
+  test("startup still rejects an existing consumer's delivery drift", () => withReplicas(async (f) => {
+    await f.a.create(f.definition);
+    const worker = await f.a.process();
+    await waitFor(async () => (await f.consumers()) === 1);
+    await worker.drain();
+    await f.jsm.consumers.update(f.stream, f.durable, { ack_wait: 90_000_000_000 });
+    await f.b.create(f.definition);
+    await f.b.process();
+    await waitFor(() => f.events.some((event) => event.type === "handler_error" && event.error?.includes("ack_wait")));
+    expect((await f.jsm.consumers.info(f.stream, f.durable)).config.ack_wait).toBe(90_000_000_000);
+  }), 30_000);
   test("staggered deletes remove a consumer recreated by an older replica", () => withReplicas(async (f) => {
     await f.a.create(f.definition);
     await f.b.create(f.definition);
@@ -189,18 +202,266 @@ describe("idempotent scheduler deletion across replicas", () => {
     await f.a.create(f.definition);
     const worker = await f.a.process();
     await waitFor(async () => (await f.consumers()) === 1);
+    await f.a.runNow({ id: "task", requestId: "consumer-ready" });
+    await waitFor(async () => (await f.a.get({ id: "task" }))?.lastRunId === "task:manual:consumer-ready");
     await worker.drain();
     const nc = f.connections[0]!;
     const request = nc.request.bind(nc);
+    let intercepted = false;
     nc.request = async (subject, payload, options) => {
       const response = await request(subject, payload, options);
-      if (subject.includes(`.CONSUMER.DELETE.${f.stream}.`)) throw new Error("delete reply lost");
+      if (subject.includes(`.CONSUMER.DELETE.${f.stream}.`)) {
+        intercepted = true;
+        throw new Error("delete reply lost");
+      }
       return response;
     };
     try { expect(await f.a.delete({ id: "task" })).toBe(true); }
     finally { nc.request = request; }
+    expect(intercepted).toBe(true);
     expect(await f.consumers()).toBe(0);
   }), 30_000);
+
+  for (const stage of ["verification", "consumer cleanup"] as const) {
+    test(`failed post-create ${stage} is retried even when the consumer now exists`, () => withReplicas(async (f) => {
+      await f.a.create(f.definition);
+      await f.b.create(f.definition);
+      const nc = f.connections[1]!;
+      const request = nc.request.bind(nc);
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let created = false;
+      let failed = false;
+      nc.request = async (subject, payload, options) => {
+        if (subject.includes(`.CONSUMER.DURABLE.CREATE.${f.stream}.`)) {
+          entered.resolve();
+          await release.promise;
+          const response = await request(subject, payload, options);
+          created = true;
+          return response;
+        }
+        if (created && !failed && (stage === "verification" ? subject.includes(".STREAM.MSG.GET.KV_") : subject.includes(`.CONSUMER.DELETE.${f.stream}.`))) {
+          failed = true;
+          throw new Error("definition verification unavailable");
+        }
+        return request(subject, payload, options);
+      };
+      try {
+        await f.b.process();
+        await entered.promise;
+        await f.a.delete({ id: "task" });
+        release.resolve();
+        await waitFor(() => failed);
+        await waitFor(async () => (await f.consumers()) === 0);
+        expect(f.events.some((event) => event.error?.includes("definition verification unavailable"))).toBe(true);
+      } finally { release.resolve(); nc.request = request; }
+    }), 30_000);
+  }
+
+  test("a create publication finishing after deletion removes its own orphan schedule", () => withReplicas(async (f) => {
+    await f.a.ready();
+    const nc = f.connections[1]!;
+    const request = nc.request.bind(nc);
+    const subject = `${subjectRoot(resourceIdentity(f.namespace, "scheduler", "shared"))}.sched.${subjectToken("task", "schedule id")}`;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    nc.request = async (target, payload, options) => {
+      if (target === subject) { entered.resolve(); await release.promise; }
+      return request(target, payload, options);
+    };
+    const creation = f.b.create(f.definition).catch((error: unknown) => error);
+    try {
+      await entered.promise;
+      expect(await f.a.delete({ id: "task" })).toBe(true);
+      release.resolve();
+      expect(await creation).toMatchObject({ name: "ConflictError" });
+      expect(await f.jsm.streams.getMessage(f.stream, { last_by_subj: subject })).toBeNull();
+    } finally { release.resolve(); await creation; nc.request = request; }
+    expect(await f.b.create(f.definition)).toEqual({ created: true, updated: false });
+  }), 30_000);
+
+  test("definition CAS prevents deleting a concurrent update", () => withReplicas(async (f) => {
+    await f.a.create(f.definition);
+    const identity = resourceIdentity(f.namespace, "scheduler", "shared");
+    const subject = `$KV.S6_SK_${identity.hash}.def.${subjectToken("task", "schedule id")}`;
+    const nc = f.connections[0]!;
+    const request = nc.request.bind(nc);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    nc.request = async (target, payload, options) => {
+      if (target === subject && options?.headers?.get("KV-Operation") === "PURGE") {
+        entered.resolve(); await release.promise;
+      }
+      return request(target, payload, options);
+    };
+    const deletion = f.a.delete({ id: "task" }).catch((error: unknown) => error);
+    try {
+      await entered.promise;
+      await f.b.create({ ...f.definition, cron: "0 1 1 1 *" });
+      release.resolve();
+      expect(await deletion).toMatchObject({ name: "ConflictError" });
+      expect((await f.b.get({ id: "task" }))?.cron).toBe("0 1 1 1 *");
+    } finally { release.resolve(); await deletion; nc.request = request; }
+  }), 30_000);
+
+  test("an absent-definition delete preserves a concurrent create and accepted manual run", () => withReplicas(async (f) => {
+    await f.a.ready();
+    const nc = f.connections[0]!;
+    const request = nc.request.bind(nc);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let intercepted = false;
+    nc.request = async (subject, payload, options) => {
+      if (!intercepted && subject === `$JS.API.STREAM.PURGE.${f.stream}`) {
+        intercepted = true;
+        entered.resolve();
+        await release.promise;
+      }
+      return request(subject, payload, options);
+    };
+    const deletion = f.a.delete({ id: "task" });
+    let runs = 0;
+    try {
+      await entered.promise;
+      await f.b.create({ ...f.definition, process: async () => { runs += 1; } });
+      await f.b.runNow({ id: "task", requestId: "new-generation" });
+      release.resolve();
+      expect(await deletion).toBe(false);
+      expect(await f.b.get({ id: "task" })).not.toBeNull();
+      await f.b.process();
+      await waitFor(() => runs === 1);
+    } finally { release.resolve(); await deletion.catch(() => {}); nc.request = request; }
+  }), 30_000);
+
+  for (const control of ["pause", "resume"] as const) {
+    test(`${control} cannot leave a consumer created after deletion`, () => withReplicas(async (f) => {
+      await f.a.create(f.definition);
+      const nc = f.connections[1]!;
+      const request = nc.request.bind(nc);
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let intercepted = false;
+      nc.request = async (subject, payload, options) => {
+        if (!intercepted && subject.includes(`.CONSUMER.DURABLE.CREATE.${f.stream}.`)) {
+          intercepted = true;
+          entered.resolve();
+          await release.promise;
+        }
+        return request(subject, payload, options);
+      };
+      const result = f.b[control]({ id: "task" }).catch((error: unknown) => error);
+      try {
+        await entered.promise;
+        await f.a.delete({ id: "task" });
+        release.resolve();
+        expect(await result).toMatchObject({ name: "NotFoundError" });
+        // Stream INFO can briefly retain the old local consumer count after
+        // consumer INFO has confirmed removal of the clustered assignment.
+        await waitFor(async () => (await f.consumers()) === 0);
+        expect(await f.consumers()).toBe(0);
+      } finally { release.resolve(); await result; nc.request = request; }
+    }), 30_000);
+  }
+
+  test("concurrent deletes finish cleanup and deleting never-created IDs adds no KV entries", () => withReplicas(async (f) => {
+    await f.a.create(f.definition);
+    await f.a.process();
+    await waitFor(async () => (await f.consumers()) === 1);
+    await Promise.all([f.a.delete({ id: "task" }), f.b.delete({ id: "task" })]);
+    expect(await f.consumers()).toBe(0);
+    const bucket = `KV_S6_SK_${resourceIdentity(f.namespace, "scheduler", "shared").hash}`;
+    const before = (await f.jsm.streams.info(bucket)).state.messages;
+    for (let i = 0; i < 3; i++) expect(await f.a.delete({ id: `never-created-${i}` })).toBe(false);
+    expect((await f.jsm.streams.info(bucket)).state.messages).toBeLessThanOrEqual(before);
+  }), 30_000);
+
+  test("draining an in-flight handler before the final delete clears late bookkeeping", () => withReplicas(async (f) => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await f.a.create({ ...f.definition, process: async () => { entered.resolve(); await release.promise; } });
+    const worker = await f.a.process();
+    await f.a.runNow({ id: "task", requestId: "in-flight" });
+    try {
+      await entered.promise;
+      expect(await f.b.delete({ id: "task" })).toBe(true);
+      release.resolve();
+      await worker.drain();
+      expect(await f.b.delete({ id: "task" })).toBe(false);
+      await f.b.create(f.definition);
+      const info = await f.b.get({ id: "task" });
+      expect(info?.runNumber).toBe(0);
+      expect(info?.lastRunId).toBeUndefined();
+    } finally { release.resolve(); await worker.drain(); }
+  }), 30_000);
+
+  for (const stage of ["definition", "schedule", "ticks", "manual"] as const) {
+    test(`a failed ${stage} cleanup rejects and repeated deletion finishes it`, () => withReplicas(async (f) => {
+      await f.a.create(f.definition);
+      await f.a.runNow({ id: "task", requestId: "retained" });
+      const nc = f.connections[0]!;
+      const request = nc.request.bind(nc);
+      const publish = nc.publish.bind(nc);
+      const identity = resourceIdentity(f.namespace, "scheduler", "shared");
+      const bucket = `S6_SK_${identity.hash}`;
+      const filter = `${subjectRoot(identity)}.${{ schedule: "sched", ticks: "tick", manual: "run", definition: "" }[stage]}.${subjectToken("task", "schedule id")}`;
+      let failed = false;
+      nc.publish = (subject, payload, options) => {
+        if (!failed && stage === "definition" && subject === `$KV.${bucket}.def.${subjectToken("task", "schedule id")}`) {
+          failed = true;
+          throw new Error("cleanup interrupted");
+        }
+        return publish(subject, payload, options);
+      };
+      nc.request = async (subject, payload, options) => {
+        if (!failed && stage !== "definition" && subject === `$JS.API.STREAM.PURGE.${f.stream}` &&
+            JSON.parse(new TextDecoder().decode(payload)).filter === filter) {
+          failed = true;
+          throw new Error("cleanup interrupted");
+        }
+        return request(subject, payload, options);
+      };
+      try {
+        await expect(f.a.delete({ id: "task" })).rejects.toThrow("cleanup interrupted");
+        expect(failed).toBe(true);
+      } finally { nc.request = request; nc.publish = publish; }
+      await f.a.delete({ id: "task" });
+      expect(await f.a.get({ id: "task" })).toBeNull();
+      expect(await f.consumers()).toBe(0);
+      const root = subjectRoot(identity);
+      for (const kind of ["sched", "tick", "run"]) {
+        expect(await f.jsm.streams.getMessage(f.stream, { last_by_subj: `${root}.${kind}.${subjectToken("task", "schedule id")}` })).toBeNull();
+      }
+    }), 30_000);
+  }
+
+  for (const stage of ["definition", "ticks"] as const) {
+    test(`a lost ${stage} purge reply can be recovered by repeating delete`, () => withReplicas(async (f) => {
+      await f.a.create(f.definition);
+      await f.a.runNow({ id: "task", requestId: "retained" });
+      const identity = resourceIdentity(f.namespace, "scheduler", "shared");
+      const token = subjectToken("task", "schedule id");
+      const nc = f.connections[0]!;
+      const request = nc.request.bind(nc);
+      let interrupted = false;
+      nc.request = async (subject, payload, options) => {
+        const response = await request(subject, payload, options);
+        if (!interrupted && (stage === "definition"
+          ? subject === `$KV.S6_SK_${identity.hash}.def.${token}` && options?.headers?.get("KV-Operation") === "PURGE"
+          : subject === `$JS.API.STREAM.PURGE.${f.stream}` && JSON.parse(new TextDecoder().decode(payload)).filter === `${subjectRoot(identity)}.tick.${token}`)) {
+          interrupted = true;
+          throw new Error("purge reply lost");
+        }
+        return response;
+      };
+      try {
+        await expect(f.a.delete({ id: "task" })).rejects.toThrow("purge reply lost");
+        expect(interrupted).toBe(true);
+      } finally { nc.request = request; }
+      expect(await f.a.delete({ id: "task" })).toBe(false);
+      expect(await f.a.get({ id: "task" })).toBeNull();
+      expect(await f.consumers()).toBe(0);
+    }), 30_000);
+  }
 
   for (const recreate of [false, true]) {
     test(`consumer creation finishing after delete ${recreate ? "preserves a new definition" : "does not leak"}`, () => withReplicas(async (f) => {
