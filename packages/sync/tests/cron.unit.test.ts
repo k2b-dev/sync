@@ -50,8 +50,14 @@ describe("cron parsing", () => {
     const cron = "30 2 * * 7";
     const first = nextCronTimestamp(cron, "Europe/Berlin", at("2026-10-24T10:00:00Z"));
     expect(first).toBe(at("2026-10-25T00:30:00Z"));
-    // The repeated 02:30 slot does not run twice. The following Sunday is CET.
+    // Local next-run calculation skips the repeated slot; NATS fires it twice (#19).
+    // The following Sunday is CET.
     expect(nextCronTimestamp(cron, "Europe/Berlin", first)).toBe(at("2026-11-01T01:30:00Z"));
+  });
+
+  test("literal wildcard siblings keep their meaning in every field", () => {
+    expect(nextCronTimestamp("0 3 *,15 * 1", "UTC", at("2026-08-22T10:00:00Z"))).toBe(at("2026-08-24T03:00:00Z"));
+    expect(() => nextCronTimestamp("0 0 30 2 1,*", "UTC", at("2026-08-22T10:00:00Z"))).toThrow("never occurs");
   });
 
   test.each(["0 3 * * 5-1", "0 3 * * 1-5-7", "*/2/3 * * * *", "1-5-7 * * * *"])("rejects malformed or descending segments in %s", (cron) => {

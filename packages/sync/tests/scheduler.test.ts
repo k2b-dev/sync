@@ -47,7 +47,7 @@ afterAll(async () => {
 });
 
 describe("scheduler definitions", () => {
-  test.each(["0 3 * * 5-1", "0 3 * * 1-5-7", "*/2/3 * * * *", "1-5-7 * * * *"])("rejects invalid %s without changing definitions", async (cron) => {
+  test.each(["0 3 * * 5-1", "0 3 * * 1-5-7", "*/2/3 * * * *", "1-5-7 * * * *", "0 0 30 2 1,*"])("rejects invalid %s without changing definitions", async (cron) => {
     const scheduler = sync.scheduler({ id: `invalid-${cron.replaceAll(/\W/g, "-")}` });
     const invalid = { id: "sunday", cron, timezone: "UTC", process: async () => {} };
     await expect(scheduler.create(invalid)).rejects.toBeInstanceOf(SyncUsageError);
@@ -83,6 +83,40 @@ describe("scheduler definitions", () => {
     const manager = await jetstreamManager(nc);
     const stored = await manager.streams.getMessage(streamName(identity), { last_by_subj: `${subjectRoot(identity)}.sched.${subjectToken("supported", "schedule id")}` });
     expect(stored.header.get("Nats-Schedule")).toBe(`0 ${cron}`);
+  });
+
+  test("Sunday-seven broker clocks preserve Europe/Berlin", async () => {
+    const schedulerId = "berlin-sunday";
+    const scheduler = sync.scheduler({ id: schedulerId });
+    await scheduler.create({ id: "sunday", cron: "30 2 * * 7", timezone: "Europe/Berlin", process: async () => {} });
+    const identity = resourceIdentity(namespace, "scheduler", schedulerId);
+    const manager = await jetstreamManager(nc);
+    const clock = await manager.streams.getMessage(streamName(identity), {
+      last_by_subj: `${subjectRoot(identity)}.sched.${subjectToken("sunday", "schedule id")}`,
+    });
+    expect(clock.header.get("Nats-Schedule")).toBe("0 30 2 * * 0");
+    expect(clock.header.get("Nats-Schedule-Time-Zone")).toBe("Europe/Berlin");
+    expect((await scheduler.get({ id: "sunday" }))?.timezone).toBe("Europe/Berlin");
+  });
+
+  test("an invalid stored time zone has a per-item configurationError", async () => {
+    const schedulerId = "invalid-zone";
+    const scheduler = sync.scheduler({ id: schedulerId });
+    await scheduler.create({ id: "valid", cron: "0 3 * * 0", process: async () => {} });
+    const identity = resourceIdentity(namespace, "scheduler", schedulerId);
+    const store = await new Kvm(nc).open(`S6_SK_${identity.hash}`);
+    await store.put(`def.${subjectToken("invalid", "schedule id")}`, JSON.stringify({
+      id: "invalid", cron: "0 3 * * 7", timezone: "Mars/Olympus", misfire: "latest",
+      createdAt: "2026-08-22T10:00:00Z", updatedAt: "2026-08-22T10:00:00Z",
+    }));
+    const invalid = await scheduler.get({ id: "invalid" });
+    expect(invalid?.nextRunAt).toBeUndefined();
+    expect(invalid?.configurationError).toContain("Mars/Olympus");
+    const listed = await scheduler.list();
+    expect(listed.map((entry) => entry.id)).toEqual(["invalid", "valid"]);
+    expect(listed.find((entry) => entry.id === "invalid")?.configurationError).toBe(invalid?.configurationError);
+    expect(listed.find((entry) => entry.id === "valid")?.nextRunAt).toBeInstanceOf(Date);
+    expect(await scheduler.delete({ id: "invalid" })).toBeTrue();
   });
 
   test("legacy Sunday-seven and malformed definitions cannot poison inspection or recovery", async () => {

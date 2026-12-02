@@ -288,6 +288,8 @@ await cron.runNow({ id: "cleanup", requestId: "manual-1" }); // durably accepted
 
 Weekdays use `0` or `7` for Sunday and `1` through `6` for Monday through Saturday. Sync expands ascending ranges and steps before mapping `7` to `0`: `5-7` means Friday through Sunday, `1-7/2` means Monday, Wednesday, Friday and Sunday, and `0,7` is one day. Only weekday segments containing a value or range endpoint of `7` are rewritten for NATS; other segments retain their exact text, including `*` and `2/2` in mixed lists. Stored definitions and inspection keep the original cron expression. Descending ranges and malformed segments such as `1-5-7` or `*/2/3` throw `SyncUsageError` before schedule state is written.
 
+For steps such as `2/2`, the locally calculated `nextRunAt` can differ from the broker; see [remaining cron parity cases](https://github.com/k2b-dev/sync/issues/19).
+
 `get()` and `list()` also return definitions left by earlier failed creates. A definition whose cron or time zone cannot be evaluated has `configurationError` and no `nextRunAt`; other entries remain available. Call `create()` with the same ID and corrected configuration, or `delete({ id })` to remove it.
 
 A failed create from an older version may have stored Sunday-seven text without publishing a broker clock. That definition looks healthy in inspection: its computed `nextRunAt` falls on Sunday and it has no `configurationError`. Retry `create()` with the same text to publish the clock; it can report `{ created: false, updated: false }` because the stored definition is unchanged. Inspection does not verify that a broker clock exists.
