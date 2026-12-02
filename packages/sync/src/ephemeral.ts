@@ -1,4 +1,6 @@
 import type { KV } from "@nats-io/kv";
+import { DeliverPolicy, JetStreamApiError } from "@nats-io/jetstream";
+import type { ApiError, StreamInfo } from "@nats-io/jetstream";
 import { decodeJson, encodeJson } from "./codec.ts";
 import { kvCasPut, kvPut } from "./kv.ts";
 import { CursorMismatchError, SnapshotOverflowError, asError } from "./errors.ts";
@@ -206,16 +208,59 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     const store = await getKv();
     const status = await store.status();
     const revision = String(status.streamInfo.state.last_seq);
-    const keys = await store.keys(tenantFilter(tenantId));
-    const rawKeys: string[] = [];
-    for await (const rawKey of keys) {
-      const key = decodeKvKey(rawKey);
-      if (key === null) continue;
-      if (input.prefix !== undefined && !key.startsWith(input.prefix)) continue;
-      rawKeys.push(rawKey);
-      // Bound the snapshot before fetching any values.
-      if (rawKeys.length > maxEntries) throw new SnapshotOverflowError(label, maxEntries);
+    const ctx = await runtime.context();
+    const subjectPrefix = `$KV.${bucket}.`;
+    const consumer = await ctx.js.consumers.getPushConsumer(`KV_${bucket}`, {
+      deliver_policy: DeliverPolicy.LastPerSubject,
+      filter_subjects: `${subjectPrefix}${tenantFilter(tenantId)}`,
+      headers_only: true,
+    });
+    // Both creation and later consumer-info replies can report zero pending
+    // during a TTL refresh, even though the retained key still exists.
+    const initial = await consumer.info(true);
+    let hasKeys = initial.num_pending > 0;
+    if (!hasKeys) {
+      // Confirm emptiness against the stream's subject index. One page is
+      // enough to check existence; don't auto-page the whole tenant's index.
+      const options = ctx.jsm.getOptions();
+      const response = await runtime.nc.request(
+        `${options.apiPrefix ?? "$JS.API"}.STREAM.INFO.KV_${bucket}`,
+        JSON.stringify({ subjects_filter: `${subjectPrefix}${tenantFilter(tenantId)}`, offset: 0 }),
+        options.timeout === undefined ? undefined : { timeout: options.timeout },
+      );
+      const page = response.json<{ state: StreamInfo["state"]; error?: ApiError }>();
+      if (page.error !== undefined) throw new JetStreamApiError(page.error);
+      hasKeys = Object.keys(page.state.subjects ?? {}).length > 0;
     }
+    const keySet = new Set<string>();
+    if (hasKeys) {
+      const messages = await consumer.consume();
+      const status = (async () => {
+        for await (const event of messages.status()) {
+          if (event.type === "heartbeat") { messages.stop(); break; }
+        }
+      })();
+      try {
+        for await (const message of messages) {
+          const operation = message.headers?.get("KV-Operation");
+          if (operation !== "DEL" && operation !== "PURGE") {
+            const rawKey = message.subject.slice(subjectPrefix.length);
+            const key = decodeKvKey(rawKey);
+            if (key !== null && (input.prefix === undefined || key.startsWith(input.prefix))) {
+              // Refreshes can deliver the same key more than once. Count keys,
+              // not revisions, against the snapshot's bound.
+              keySet.add(rawKey);
+              if (keySet.size > maxEntries) throw new SnapshotOverflowError(label, maxEntries);
+            }
+          }
+          if (message.info.pending === 0) break;
+        }
+      } finally {
+        messages.stop();
+        await status;
+      }
+    }
+    const rawKeys = [...keySet];
     const entries: EphemeralEntry<T>[] = [];
     const chunkSize = 32;
     for (let i = 0; i < rawKeys.length; i += chunkSize) {

@@ -355,6 +355,8 @@ for await (const event of registry.watch({ after: snap.revision })) {
 }
 ```
 
+Snapshots contain each live key at most once and count distinct keys against `maxEntries`, even while their TTLs are refreshed. A key deleted or expired during the snapshot can be omitted.
+
 A watch without `after` starts by replaying the current entries as upserts, then streams changes. If the watch revision fell out of history, one explicit `resync_required` event is emitted and the watch ends — take a fresh snapshot; Sync never silently skips ahead. TTLs round up to whole seconds (NATS minimum 1s); entries read back via snapshot/watch report `updatedAt` and omit `expiresAt` (a reader cannot know custom per-key TTLs).
 
 ## Object store
