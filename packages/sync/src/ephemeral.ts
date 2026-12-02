@@ -2,7 +2,7 @@ import type { KV } from "@nats-io/kv";
 import { JetStreamApiError } from "@nats-io/jetstream";
 import type { ApiError, StreamInfo } from "@nats-io/jetstream";
 import { decodeJson, encodeJson } from "./codec.ts";
-import { kvCasPut, kvPut } from "./kv.ts";
+import { kvCasPut, kvDelete, kvPut } from "./kv.ts";
 import { CursorMismatchError, SnapshotOverflowError, SnapshotSubjectLimitError, SnapshotTimeoutError, asError } from "./errors.ts";
 import { assertName, assertSubjectLength, decodeSubjectToken, kvBucketName, resourceIdentity, subjectToken } from "./naming.ts";
 import { ensureKv, toStorageType } from "./resources.ts";
@@ -79,6 +79,7 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
   const replicas = config.replicas ?? runtime.defaults.replicas;
   const storage = toStorageType(runtime.defaults.storage);
   const bucket = kvBucketName(identity);
+  const markerTTL = Math.max(config.ttlMs, 1_000);
   const label = `ephemeral ${config.id}`;
 
   let kv: KV | null = null;
@@ -95,7 +96,7 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
         replicas,
         storage,
         // Expiry markers must outlive watch resume windows; tie them to the TTL.
-        markerTTL: Math.max(config.ttlMs, 1_000),
+        markerTTL,
       });
     },
     summary: async (ctx: ProvisionContext) => {
@@ -198,7 +199,7 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     const rawKey = kvKey(tenantId, input.key);
     const entry = await store.get(rawKey);
     if (entry === null || entry.operation !== "PUT") return false;
-    await store.delete(rawKey);
+    await kvDelete(await runtime.context(), bucket, rawKey, `${ttlSeconds(markerTTL)}s`);
     return true;
   };
 
@@ -209,35 +210,29 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     const ctx = await runtime.context();
     const options = ctx.jsm.getOptions();
     const timeoutMs = options.timeout ?? 5_000;
-    const started = performance.now();
-    const deadline = started + timeoutMs;
-    // Reserve the final quarter for a leader index check after missing-value
-    // retries. Every batch shares this budget, including tombstone reads.
-    const readDeadline = started + timeoutMs * 0.75;
-    const bounded = async <V>(operation: () => Promise<V>, until = deadline): Promise<V> => {
+    const bounded = async <V>(operation: () => Promise<V>, until = performance.now() + timeoutMs): Promise<V> => {
       const remaining = until - performance.now();
       if (remaining <= 0) throw new SnapshotTimeoutError(label);
       let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        return await Promise.race([
-          operation(),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new SnapshotTimeoutError(label)), remaining);
-          }),
-        ]);
-      } finally { clearTimeout(timer); }
+      // Register first: the raw request has its full normal timeout, so this
+      // budget consistently wins rather than leaking a NATS TimeoutError.
+      const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new SnapshotTimeoutError(label)), remaining);
+      });
+      try { return await Promise.race([expired, operation()]); }
+      finally { clearTimeout(timer); }
     };
     const status = await bounded(() => store.status());
     const revision = String(status.streamInfo.state.last_seq);
     const subjectPrefix = `$KV.${bucket}.`;
-    const indexedKeys = async (): Promise<Set<string>> => {
+    const indexedKeys = async (until?: number): Promise<Set<string>> => {
       // The physical subject index is read under the leader store lock. Never
       // page it: movement between pages can omit a continuously live key.
       const response = await bounded(() => runtime.nc.request(
         `${options.apiPrefix ?? "$JS.API"}.STREAM.INFO.KV_${bucket}`,
         JSON.stringify({ subjects_filter: `${subjectPrefix}${tenantFilter(tenantId)}`, offset: 0 }),
-        { timeout: Math.max(1, deadline - performance.now()) },
-      ));
+        { timeout: timeoutMs },
+      ), until);
       const page = response.json<{ state: StreamInfo["state"]; total?: number; error?: ApiError }>();
       if (page.error !== undefined) throw new JetStreamApiError(page.error);
       const subjects = Object.keys(page.state.subjects ?? {});
@@ -251,43 +246,51 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     });
     const entries = new Map<string, EphemeralEntry<T>>();
     const missing = new Set<string>();
-    const read = async (keys: string[]): Promise<void> => {
-      for (let i = 0; i < keys.length; i += 32) {
-        const chunk = keys.slice(i, i + 32);
-        const fetched = await bounded(() => Promise.all(chunk.map((rawKey) => store.get(rawKey))), readDeadline);
-        for (let j = 0; j < chunk.length; j++) {
-          const rawKey = chunk[j]!;
-          const entry = fetched[j];
-          if (entry === null || entry === undefined) {
-            missing.add(rawKey);
-            continue;
-          }
-          missing.delete(rawKey);
-          // Explicit tombstones and empty NATS MaxAge markers are not live.
-          if (entry.operation !== "PUT" || entry.value.length === 0) continue;
-          try {
-            entries.set(rawKey, toEntry(rawKey, decodeJson<T>(entry.value), entry.revision, entry.created, null));
-          } catch (error) {
-            runtime.events.emit({ type: "handler_error", resource: config.id, kind: "ephemeral", error: asError(error).message });
-          }
-          if (entries.size > maxEntries) throw new SnapshotOverflowError(label, maxEntries);
+    const readChunk = async (keys: string[], until?: number): Promise<void> => {
+      const fetched = await bounded(() => Promise.all(keys.map((rawKey) => store.get(rawKey))), until);
+      for (let j = 0; j < keys.length; j++) {
+        const rawKey = keys[j]!;
+        const entry = fetched[j];
+        if (entry === null || entry === undefined) {
+          missing.add(rawKey);
+          continue;
         }
+        missing.delete(rawKey);
+        if (entry.operation !== "PUT" || entry.value.length === 0) continue;
+        try {
+          entries.set(rawKey, toEntry(rawKey, decodeJson<T>(entry.value), entry.revision, entry.created, null));
+        } catch (error) {
+          runtime.events.emit({ type: "handler_error", resource: config.id, kind: "ephemeral", error: asError(error).message });
+        }
+        if (entries.size > maxEntries) throw new SnapshotOverflowError(label, maxEntries);
       }
     };
-    await read(rawKeys);
-    while (missing.size > 0 && performance.now() < readDeadline) {
-      await bounded(() => new Promise<void>((resolve) => setTimeout(resolve, Math.min(25, Math.max(0, readDeadline - performance.now())))));
-      try { await read([...missing]); }
-      catch (error) {
-        if (!(error instanceof SnapshotTimeoutError)) throw error;
-        break;
-      }
-    }
+    // Healthy first-pass batches each keep the normal request timeout. Large
+    // snapshots must not fail just because their total duration exceeds it.
+    for (let i = 0; i < rawKeys.length; i += 32) await readChunk(rawKeys.slice(i, i + 32));
     if (missing.size > 0) {
-      const current = await indexedKeys();
-      // A follower returning not-found is not proof of deletion. Only omit
-      // after the retry budget AND leader confirmation that the key is gone.
-      if ([...missing].some((rawKey) => current.has(rawKey))) throw new SnapshotTimeoutError(label);
+      const deadline = performance.now() + timeoutMs;
+      let recheckAt = performance.now() + 100;
+      const recheck = async (): Promise<void> => {
+        if (performance.now() < recheckAt) return;
+        const current = await indexedKeys(deadline);
+        // Leader absence is authoritative even before the budget expires.
+        for (const rawKey of missing) if (!current.has(rawKey)) missing.delete(rawKey);
+        recheckAt = performance.now() + 100;
+      };
+      while (missing.size > 0) {
+        await recheck();
+        if (missing.size === 0) break;
+        await bounded(() => new Promise<void>((resolve) => setTimeout(resolve, 25)), deadline);
+        const pending = [...missing];
+        for (let i = 0; i < pending.length; i += 32) {
+          // Recheck between batches too, so many vanished keys do not postpone
+          // authoritative omission until an entire retry round has finished.
+          await recheck();
+          const chunk = pending.slice(i, i + 32).filter((rawKey) => missing.has(rawKey));
+          if (chunk.length > 0) await readChunk(chunk, deadline);
+        }
+      }
     }
     return { entries: [...entries.values()], revision };
   };

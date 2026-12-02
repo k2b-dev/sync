@@ -12,7 +12,7 @@ import { cleanupNamespaces, testNamespace, waitFor } from "./helpers.ts";
 
 const requestText = (payload: Payload | undefined): string => typeof payload === "string" ? payload : new TextDecoder().decode(payload);
 
-const snapshotFixture = async (config: Pick<EphemeralConfig, "history" | "maxEntries">) => {
+const snapshotFixture = async (config: Partial<Pick<EphemeralConfig, "ttlMs" | "history" | "maxEntries">>) => {
   const namespace = testNamespace();
   const nc = await connectToCluster();
   const sync = createSync({ connection: nc, namespace, application: "snapshot-test" });
@@ -23,7 +23,7 @@ const snapshotFixture = async (config: Pick<EphemeralConfig, "history" | "maxEnt
 };
 
 const withSnapshot = async (
-  config: Pick<EphemeralConfig, "history" | "maxEntries">,
+  config: Partial<Pick<EphemeralConfig, "ttlMs" | "history" | "maxEntries">>,
   run: (fixture: Awaited<ReturnType<typeof snapshotFixture>>) => Promise<void>,
 ) => {
   const f = await snapshotFixture(config);
@@ -50,7 +50,7 @@ const replicated = async (f: Pick<Awaited<ReturnType<typeof snapshotFixture>>, "
   }
 };
 
-test.each(["creation", "delivery"] as const)("snapshot retains multiple live keys when the %s pending count ends replay early", async (stage) => {
+test.each(["creation", "delivery", "info"] as const)("snapshot retains multiple live keys when the %s pending count ends replay early", async (stage) => {
   const namespace = testNamespace();
   const nc = await connectToCluster();
   const sync = createSync({ connection: nc, namespace, application: "snapshot-test" });
@@ -60,6 +60,7 @@ test.each(["creation", "delivery"] as const)("snapshot retains multiple live key
   let indexed = false;
   let deliveredZero = false;
   let refreshed = false;
+  let poisoned = false;
   try {
     await registry.upsert({ key: "capabilities/a", value: 1 });
     await registry.upsert({ key: "capabilities/b", value: 2 });
@@ -68,6 +69,9 @@ test.each(["creation", "delivery"] as const)("snapshot retains multiple live key
       if (callback === undefined) return subscribe(subject, options);
       return subscribe(subject, { ...options, callback: (error, message) => {
         if (error === null && message.reply?.startsWith("$JS.ACK.")) {
+          // INFO can report zero before any replay delivery reaches the
+          // iterator. Hold those deliveries to reproduce that ordering exactly.
+          if (stage === "info") return;
           deliveredZero = true;
           const parts = message.reply.split(".");
           parts[parts.length - 1] = "0";
@@ -84,7 +88,9 @@ test.each(["creation", "delivery"] as const)("snapshot retains multiple live key
         refreshed = true;
         expect(await registry.touch({ key: "capabilities/a" })).toBeTrue();
       }
-      if (stage === "creation" && target.includes(".CONSUMER.CREATE.")) {
+      if ((stage === "creation" && target.includes(".CONSUMER.CREATE.")) ||
+        (stage === "info" && target.includes(".CONSUMER.INFO."))) {
+        poisoned = true;
         const info = response.json<ConsumerInfo>();
         Object.defineProperty(response, "data", { value: new TextEncoder().encode(JSON.stringify({ ...info, num_pending: 0 })) });
       }
@@ -92,7 +98,13 @@ test.each(["creation", "delivery"] as const)("snapshot retains multiple live key
     };
     const snapshot = await registry.snapshot();
     expect(refreshed).toBeTrue();
-    expect(indexed || deliveredZero).toBeTrue();
+    expect(indexed || deliveredZero || poisoned).toBeTrue();
+    const bucket = kvBucketName(resourceIdentity(namespace, "ephemeral", "refresh"));
+    const jsm = await jetstreamManager(nc);
+    const retained = await jsm.streams.getMessage(`KV_${bucket}`, {
+      last_by_subj: `$KV.${bucket}.t.${subjectToken("default", "tenantId")}.k.${subjectToken("capabilities/a", "key")}`,
+    });
+    expect(retained?.string()).toBe("1");
     expect(snapshot.entries.map(({ key, value }) => ({ key, value })).toSorted((a, b) => a.key.localeCompare(b.key))).toEqual([
       { key: "capabilities/a", value: 1 }, { key: "capabilities/b", value: 2 },
     ]);
@@ -288,6 +300,78 @@ const missingResponse = <M extends { headers?: unknown }>(response: M): M => new
   get: (target, property) => property === "headers" ? headers(404, "Message Not Found") : Reflect.get(target, property, target),
 });
 
+test("the snapshot deadline wins over a silent raw NATS request timeout", () => withSnapshot({}, async (f) => {
+  await f.registry.upsert({ key: "live", value: 7 });
+  const jsm = await jetstreamManager(f.nc);
+  const timeout = jsm.getOptions().timeout;
+  if (timeout === undefined) throw new Error("NATS API timeout is required");
+  const silent = f.nc.subscribe(`${f.bucket}.silent`, { callback: () => {} });
+  await f.nc.flush();
+  const request = f.nc.request.bind(f.nc);
+  let clock = 0;
+  let reads = 0;
+  let indexed = 0;
+  const now = spyOn(performance, "now").mockImplementation(() => clock);
+  f.nc.request = async (target, payload, options) => {
+    if (target.includes(".STREAM.INFO.KV_") && requestText(payload).includes("subjects_filter") && ++indexed === 2) {
+      return request(silent.getSubject(), payload, options);
+    }
+    const response = await request(target, payload, options);
+    if (target.includes(".DIRECT.GET.")) {
+      if (++reads === 2) clock = timeout - 20;
+      return missingResponse(response);
+    }
+    return response;
+  };
+  try {
+    await expect(f.registry.snapshot()).rejects.toBeInstanceOf(SnapshotTimeoutError);
+    expect(indexed).toBe(2);
+  } finally { now.mockRestore(); f.nc.request = request; silent.unsubscribe(); }
+}), 10_000);
+
+test("missing value retry batches share a single recovery budget", () => withSnapshot({}, async (f) => {
+  for (let i = 0; i < 33; i++) await f.registry.upsert({ key: `key-${i}`, value: i });
+  const jsm = await jetstreamManager(f.nc);
+  const timeout = jsm.getOptions().timeout;
+  if (timeout === undefined) throw new Error("NATS API timeout is required");
+  const request = f.nc.request.bind(f.nc);
+  let clock = 0;
+  let reads = 0;
+  const now = spyOn(performance, "now").mockImplementation(() => clock);
+  f.nc.request = async (target, payload, options) => {
+    const response = await request(target, payload, options);
+    if (target.includes(".DIRECT.GET.")) {
+      if (++reads > 33) clock += timeout / 16;
+      return missingResponse(response);
+    }
+    return response;
+  };
+  try {
+    await expect(f.registry.snapshot()).rejects.toBeInstanceOf(SnapshotTimeoutError);
+    expect(reads).toBeLessThanOrEqual(65);
+  } finally { now.mockRestore(); f.nc.request = request; }
+}), 10_000);
+
+test("delete markers expire without reviving older custom-TTL history", () => withSnapshot({ ttlMs: 1_000, history: 3 }, async (f) => {
+  const put = await f.registry.upsert({ key: "deleted", value: 7, ttlMs: 180_000 });
+  await replicated(f, "deleted", Number(put.revision));
+  expect(await f.registry.delete({ key: "deleted" })).toBeTrue();
+  const jsm = await jetstreamManager(f.nc);
+  const deleted = await jsm.streams.getMessage(`KV_${f.bucket}`, { last_by_subj: f.subject("deleted") });
+  expect(deleted?.header.get("KV-Operation")).toBe("DEL");
+  expect(deleted?.header.get("Nats-TTL")).toBe("1s");
+  expect(deleted?.header.get("Nats-Rollup")).toBe("sub");
+  // Observe physical removal, rather than assuming a sleep proves expiry.
+  // Rollup must also remove the 180-second PUT before the one-second DEL expires.
+  await waitFor(async () => {
+    const response = await f.nc.request(`$JS.API.STREAM.INFO.KV_${f.bucket}`, JSON.stringify({ subjects_filter: f.subject("deleted") }));
+    const info = response.json<StreamInfo>();
+    expect(info.state.messages).toBeLessThanOrEqual(1);
+    return Object.keys(info.state.subjects ?? {}).length === 0;
+  });
+  expect((await f.registry.snapshot()).entries).toEqual([]);
+}), 15_000);
+
 test("snapshot retries a follower not-found for an indexed live key", () => withSnapshot({}, async (f) => {
   await f.registry.upsert({ key: "live", value: 7 });
   const request = f.nc.request.bind(f.nc);
@@ -303,8 +387,9 @@ test("snapshot retries a follower not-found for an indexed live key", () => with
   } finally { f.nc.request = request; }
 }), 10_000);
 
-test.each(["retained", "removed"] as const)("after the read budget a missing key is omitted only when absent from the leader index (%s)", (state) => withSnapshot({}, async (f) => {
+test.each(["retained", "removed"] as const)("missing recovery checks the leader after a few retries (%s)", (state) => withSnapshot({}, async (f) => {
   await f.registry.upsert({ key: "live", value: 7 });
+  await f.registry.upsert({ key: "healthy", value: 8 });
   const jsm = await jetstreamManager(f.nc);
   const timeout = jsm.getOptions().timeout;
   if (timeout === undefined) throw new Error("NATS API timeout is required");
@@ -316,24 +401,27 @@ test.each(["retained", "removed"] as const)("after the read budget a missing key
   f.nc.request = async (target, payload, options) => {
     const response = await request(target, payload, options);
     if (target.includes(".STREAM.INFO.KV_") && requestText(payload).includes("subjects_filter")) indexed++;
-    if (target.includes(".DIRECT.GET.")) {
+    if (target.includes(".DIRECT.GET.") && (target.includes(f.subject("live")) || requestText(payload).includes(f.subject("live")))) {
       reads++;
-      if (state === "removed") await jsm.streams.purge(`KV_${f.bucket}`, { filter: f.subject("live") });
-      clock = timeout * 0.75;
+      if (state === "removed" && reads === 1) await jsm.streams.purge(`KV_${f.bucket}`, { filter: f.subject("live") });
+      clock += state === "removed" ? 25 : timeout / 2;
       return missingResponse(response);
     }
     return response;
   };
   try {
-    if (state === "removed") expect((await f.registry.snapshot()).entries).toEqual([]);
+    if (state === "removed") {
+      expect((await f.registry.snapshot()).entries.map((entry) => entry.key)).toEqual(["healthy"]);
+      expect(clock).toBeLessThan(timeout * 0.25);
+      expect(reads).toBeLessThanOrEqual(5);
+    }
     else await expect(f.registry.snapshot()).rejects.toBeInstanceOf(SnapshotTimeoutError);
-    expect(reads).toBe(1);
-    expect(indexed).toBe(2);
+    expect(indexed).toBeGreaterThanOrEqual(2);
   } finally { now.mockRestore(); f.nc.request = request; }
 }), 10_000);
 
 // The clock advances after the first batch, rather than relying on slow I/O.
-test("all value batches share one snapshot API budget", () => withSnapshot({}, async (f) => {
+test("healthy value batches retain their own API timeout even when the first pass takes longer", () => withSnapshot({}, async (f) => {
   for (let i = 0; i < 33; i++) await f.registry.upsert({ key: `key-${i}`, value: i });
   const jsm = await jetstreamManager(f.nc);
   const timeout = jsm.getOptions().timeout;
@@ -348,7 +436,7 @@ test("all value batches share one snapshot API budget", () => withSnapshot({}, a
     return response;
   };
   try {
-    await expect(f.registry.snapshot()).rejects.toBeInstanceOf(SnapshotTimeoutError);
-    expect(reads).toBe(32);
+    expect((await f.registry.snapshot()).entries).toHaveLength(33);
+    expect(reads).toBe(33);
   } finally { now.mockRestore(); f.nc.request = request; }
 }), 10_000);

@@ -1234,7 +1234,7 @@ final for v6:
    queues would break serial-per-partition semantics; `process()` covers them.
 7. **Ephemeral TTLs are second-resolution** (NATS per-message TTL minimum 1s;
    values round up). `touch()` republishes the last value with a fresh TTL.
-   Bounded snapshots throw `SnapshotOverflowError` beyond `maxEntries`.
+   Snapshots count distinct decoded live values against `maxEntries` and throw `SnapshotOverflowError` beyond it. One leader index response bounds physical tenant subjects (including markers, before key-prefix filtering) at 100,000; more throws `SnapshotSubjectLimitError`. Healthy value batches each have the normal API timeout; missing values share one recovery timeout, with leader rechecks after about 100 ms. Request/recovery expiry throws `SnapshotTimeoutError`; retry. Deletes write finite DEL markers and remove older key revisions; old permanent tombstones need operator maintenance (README). DIRECT.GET can still return stale follower values; see #24.
 8. **`submitMany` byte backpressure.** In addition to `publishConcurrency`,
    `maxPendingBytes` (default 8 MiB) bounds in-flight encoded publish bytes.
 9. **Pump additions.** `leaseMs` (default 60 s, min 2 s) tunes crash-takeover

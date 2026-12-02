@@ -330,12 +330,14 @@ for await (const ev of e.watch({ tenantId?, prefix?, after?, signal? })) {
 // subjects (including tombstones/TTL markers, before key-prefix filtering).
 // SnapshotSubjectLimitError: split the tenant or remove retained subjects.
 // maxEntries counts distinct decoded live values only; not tombstones/markers.
-// Batches of 32 share the NATS API timeout. Missing values are retried with
-// <=25 ms waits; the last quarter is reserved for a leader index recheck.
-// A missing value is omitted only after retries and confirmation it is no longer
-// indexed. Returned tombstones/empty TTL markers are omitted without retry.
-// SnapshotTimeoutError means the budget expired or an indexed value stayed
-// missing: retry or narrow the tenant/prefix. Reads are not atomic; DIRECT.GET can return stale follower
+// Healthy batches of 32 each keep the normal NATS API timeout; no total first-pass limit.
+// Missing values share one recovery timeout with <=25 ms waits and leader index
+// rechecks after about 100 ms and between retry batches. Omit a missing key as
+// soon as it is no longer indexed; returned tombstones/empty markers need no retry.
+// SnapshotTimeoutError: a request or missing-value recovery timed out; retry.
+// delete writes a finite DEL marker (declaration/marker TTL) and rolls up older
+// revisions. Older permanent tombstones need operator maintenance (README).
+// Reads are not atomic; DIRECT.GET can return stale follower
 // values (or tombstones hiding recreated keys) that watch(after) cannot repair.
 // See k2b-dev/sync#24 (leader-read grant).
 // snapshot/watch entries carry updatedAt only; expiresAt exists on upsert results.
@@ -418,7 +420,7 @@ runtime returns `false` without renewing or emitting a loss event.
 
 ## Errors
 
-`SyncError` base; `SyncLifecycleError`, `UnsupportedServerError`, `InvalidNameError` (name/bounds violations), `SyncUsageError` (API misuse: mutually exclusive options, reader on partitioned queues, foreign ObjectRef, reserved metadata, invalid cron), `NotFoundError` (missing dead letter / schedule), `ConflictingResourceDeclarationError`, `ResourceIdentityCollisionError`, `ResourceDriftError { resource, differences }`, `PayloadTooLargeError { actualBytes, maxBytes }`, `ObjectTooLargeError`, `StaleDeliveryError`, `RetentionGapError { requested, firstAvailable, resumeAfter }`, `CursorMismatchError`, `BatchSubmitError { accepted, duplicates }`, `StoreFullError` (queue/job with `whenFull: "reject"` at its limit; nothing accepted), `ConflictError` (lost expectedAfter or schedule create/delete race), `SnapshotOverflowError { maxEntries }`, `SnapshotSubjectLimitError { maxSubjects, actualSubjects }` (physical tenant index exceeds one response page), `SnapshotTimeoutError` (snapshot read budget exhausted or an indexed value stayed missing; retry). Config validation throws plain `RangeError`; empty namespace/application throws `SyncLifecycleError`; non-serializable payloads throw `TypeError`.
+`SyncError` base; `SyncLifecycleError`, `UnsupportedServerError`, `InvalidNameError` (name/bounds violations), `SyncUsageError` (API misuse: mutually exclusive options, reader on partitioned queues, foreign ObjectRef, reserved metadata, invalid cron), `NotFoundError` (missing dead letter / schedule), `ConflictingResourceDeclarationError`, `ResourceIdentityCollisionError`, `ResourceDriftError { resource, differences }`, `PayloadTooLargeError { actualBytes, maxBytes }`, `ObjectTooLargeError`, `StaleDeliveryError`, `RetentionGapError { requested, firstAvailable, resumeAfter }`, `CursorMismatchError`, `BatchSubmitError { accepted, duplicates }`, `StoreFullError` (queue/job with `whenFull: "reject"` at its limit; nothing accepted), `ConflictError` (lost expectedAfter or schedule create/delete race), `SnapshotOverflowError { maxEntries }`, `SnapshotSubjectLimitError { maxSubjects, actualSubjects }` (physical tenant index exceeds one response page), `SnapshotTimeoutError` (snapshot request or missing-value recovery timed out; retry). Config validation throws plain `RangeError`; empty namespace/application throws `SyncLifecycleError`; non-serializable payloads throw `TypeError`.
 
 ## NATS feature map
 

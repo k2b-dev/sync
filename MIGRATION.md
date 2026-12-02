@@ -1,6 +1,6 @@
 # Migrating @k2b/sync v6 → v7
 
-v7 changes the default size of queues and jobs and adds two opt-in controls for them. Two changes can break an existing 6.x deployment: the smaller default byte limit and the stricter `terminalRetentionMs`. Everything else is additive.
+v7 changes the default size of queues and jobs and adds two opt-in controls for them. Two changes in 7.0 can break an existing 6.x deployment: the smaller default byte limit and the stricter `terminalRetentionMs`. Version 7.3 also makes scheduler `nextRunAt` optional and adds explicit snapshot failure cases; see below. Other changes are additive.
 
 ## Smaller default stores
 
@@ -152,3 +152,11 @@ There is no v6 browser runtime. What to do instead:
 - [ ] Kill -9 a worker pod: its in-flight work redelivers after `ackWaitMs`.
 - [ ] Restart everything: accepted jobs, pump runs, and schedule ticks resume.
 - [ ] DLQ inspection/requeue wired into your ops tooling.
+
+## Upgrading to 7.3
+
+Scheduler `get()` and `list()` return `nextRunAt?: Date`: callers must handle its absence and may inspect `configurationError` for a stored definition that cannot be parsed. One invalid definition no longer prevents reading the others. Weekday 7 means Sunday and is normalized before publishing to NATS.
+
+Handle `SnapshotSubjectLimitError` when a tenant exceeds 100,000 physical subjects (including retained markers, even with a narrower prefix), and `SnapshotTimeoutError` when a snapshot request or missing-value recovery times out. Retry a timed-out snapshot; split an oversized tenant or remove retained deleted subjects. `SnapshotOverflowError` still applies only to distinct decoded live entries beyond `maxEntries`. Healthy first-pass batches each keep the normal request timeout rather than sharing a total deadline.
+
+Ephemeral `delete()` now removes older revisions and writes an expiring DEL marker with the declaration marker TTL. Old permanent tombstones remain: operators should pause writers, inspect latest records through the leader, and purge only exact deleted/expired subjects and their history as described in the README. No new application grant is required. Older replicas can still write permanent tombstones and omit keys during TTL-refresh snapshots until upgraded. DIRECT.GET stale-value limitations remain tracked in [#24](https://github.com/k2b-dev/sync/issues/24).

@@ -135,10 +135,10 @@ export class SnapshotSubjectLimitError extends SyncError {
   }
 }
 
-/** A snapshot could not safely read indexed values within the NATS API budget. */
+/** A snapshot request or missing-value recovery exceeded its NATS API budget. */
 export class SnapshotTimeoutError extends SyncError {
   constructor(resource: string) {
-    super(`${resource} snapshot could not resolve indexed values within the NATS API timeout; retry the snapshot`);
+    super(`${resource} snapshot request or missing-value recovery timed out; retry the snapshot`);
   }
 }
 
