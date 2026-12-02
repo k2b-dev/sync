@@ -355,7 +355,7 @@ for await (const event of registry.watch({ after: snap.revision })) {
 }
 ```
 
-Snapshots contain each live key at most once and count distinct keys against `maxEntries`, even while their TTLs are refreshed. A key deleted or expired during the snapshot can be omitted.
+Snapshots enumerate the tenant’s physical subject index in pages of at most 100,000 subjects and stop at the first page’s total, so concurrent additions cannot keep the scan running. Values are read in batches of 32; only distinct live entries count against `maxEntries` (default 10,000). Exceeding it throws `SnapshotOverflowError`; narrow the tenant/prefix or raise the bound. Tombstones and TTL markers do not count. A key deleted or expired during the snapshot can be omitted; concurrent changes across pages do not form an atomic view.
 
 A watch without `after` starts by replaying the current entries as upserts, then streams changes. If the watch revision fell out of history, one explicit `resync_required` event is emitted and the watch ends — take a fresh snapshot; Sync never silently skips ahead. TTLs round up to whole seconds (NATS minimum 1s); entries read back via snapshot/watch report `updatedAt` and omit `expiresAt` (a reader cannot know custom per-key TTLs).
 

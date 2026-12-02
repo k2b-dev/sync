@@ -1,5 +1,5 @@
 import type { KV } from "@nats-io/kv";
-import { DeliverPolicy, JetStreamApiError } from "@nats-io/jetstream";
+import { JetStreamApiError } from "@nats-io/jetstream";
 import type { ApiError, StreamInfo } from "@nats-io/jetstream";
 import { decodeJson, encodeJson } from "./codec.ts";
 import { kvCasPut, kvPut } from "./kv.ts";
@@ -22,7 +22,7 @@ export type EphemeralConfig = {
   ttlMs: number;
   /** Revisions kept per key. Default 1. */
   history?: number;
-  /** Bounded snapshot size. Default 10_000. */
+  /** Maximum distinct live entries per snapshot. Default 10_000. */
   maxEntries?: number;
   maxValueBytes?: number;
   replicas?: number;
@@ -210,74 +210,56 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     const revision = String(status.streamInfo.state.last_seq);
     const ctx = await runtime.context();
     const subjectPrefix = `$KV.${bucket}.`;
-    const consumer = await ctx.js.consumers.getPushConsumer(`KV_${bucket}`, {
-      deliver_policy: DeliverPolicy.LastPerSubject,
-      filter_subjects: `${subjectPrefix}${tenantFilter(tenantId)}`,
-      headers_only: true,
-    });
-    // Both creation and later consumer-info replies can report zero pending
-    // during a TTL refresh, even though the retained key still exists.
-    const initial = await consumer.info(true);
-    let hasKeys = initial.num_pending > 0;
-    if (!hasKeys) {
-      // Confirm emptiness against the stream's subject index. One page is
-      // enough to check existence; don't auto-page the whole tenant's index.
-      const options = ctx.jsm.getOptions();
+    const options = ctx.jsm.getOptions();
+    const entries = new Map<string, EphemeralEntry<T>>();
+    let subjectCount: number | undefined;
+    for (let offset = 0; ; ) {
+      // Unlike consumer pending counts, the physical subject index does not
+      // temporarily omit keys while TTL refresh replaces their revisions.
+      // Request one page (at most 100,000 subjects), not the client's
+      // auto-paged aggregate. Keep the first total as the finite scan bound.
       const response = await runtime.nc.request(
         `${options.apiPrefix ?? "$JS.API"}.STREAM.INFO.KV_${bucket}`,
-        JSON.stringify({ subjects_filter: `${subjectPrefix}${tenantFilter(tenantId)}`, offset: 0 }),
+        JSON.stringify({ subjects_filter: `${subjectPrefix}${tenantFilter(tenantId)}`, offset }),
         options.timeout === undefined ? undefined : { timeout: options.timeout },
       );
-      const page = response.json<{ state: StreamInfo["state"]; error?: ApiError }>();
+      const page = response.json<{ state: StreamInfo["state"]; total?: number; error?: ApiError }>();
       if (page.error !== undefined) throw new JetStreamApiError(page.error);
-      hasKeys = Object.keys(page.state.subjects ?? {}).length > 0;
-    }
-    const keySet = new Set<string>();
-    if (hasKeys) {
-      const messages = await consumer.consume();
-      const status = (async () => {
-        for await (const event of messages.status()) {
-          if (event.type === "heartbeat") { messages.stop(); break; }
+      const subjects = Object.keys(page.state.subjects ?? {});
+      subjectCount ??= page.total ?? subjects.length;
+      const rawKeys: string[] = [];
+      for (const subject of subjects) {
+        const rawKey = subject.slice(subjectPrefix.length);
+        const key = decodeKvKey(rawKey);
+        if (key !== null && (input.prefix === undefined || key.startsWith(input.prefix))) {
+          rawKeys.push(rawKey);
         }
-      })();
-      try {
-        for await (const message of messages) {
-          const operation = message.headers?.get("KV-Operation");
-          if (operation !== "DEL" && operation !== "PURGE") {
-            const rawKey = message.subject.slice(subjectPrefix.length);
-            const key = decodeKvKey(rawKey);
-            if (key !== null && (input.prefix === undefined || key.startsWith(input.prefix))) {
-              // Refreshes can deliver the same key more than once. Count keys,
-              // not revisions, against the snapshot's bound.
-              keySet.add(rawKey);
-              if (keySet.size > maxEntries) throw new SnapshotOverflowError(label, maxEntries);
-            }
+      }
+      const chunkSize = 32;
+      for (let i = 0; i < rawKeys.length; i += chunkSize) {
+        const chunk = rawKeys.slice(i, i + chunkSize);
+        const fetched = await Promise.all(chunk.map((rawKey) => store.get(rawKey)));
+        for (let j = 0; j < chunk.length; j++) {
+          const entry = fetched[j];
+          // NATS TTL markers have empty data and Nats-Marker-Reason, without
+          // KV-Operation. Neither they nor explicit tombstones are live keys.
+          if (entry === null || entry === undefined || entry.operation !== "PUT" || entry.value.length === 0) {
+            entries.delete(chunk[j]!);
+            continue;
           }
-          if (message.info.pending === 0) break;
-        }
-      } finally {
-        messages.stop();
-        await status;
-      }
-    }
-    const rawKeys = [...keySet];
-    const entries: EphemeralEntry<T>[] = [];
-    const chunkSize = 32;
-    for (let i = 0; i < rawKeys.length; i += chunkSize) {
-      const chunk = rawKeys.slice(i, i + chunkSize);
-      const fetched = await Promise.all(chunk.map((rawKey) => store.get(rawKey)));
-      for (let j = 0; j < chunk.length; j++) {
-        const entry = fetched[j];
-        if (entry === null || entry === undefined || entry.operation !== "PUT") continue;
-        try {
-          entries.push(toEntry(chunk[j]!, decodeJson<T>(entry.value), entry.revision, entry.created, null));
-        } catch (error) {
-          // One corrupt value must not poison every snapshot.
-          runtime.events.emit({ type: "handler_error", resource: config.id, kind: "ephemeral", error: asError(error).message });
+          try {
+            entries.set(chunk[j]!, toEntry(chunk[j]!, decodeJson<T>(entry.value), entry.revision, entry.created, null));
+          } catch (error) {
+            // One corrupt value must not poison every snapshot.
+            runtime.events.emit({ type: "handler_error", resource: config.id, kind: "ephemeral", error: asError(error).message });
+          }
+          if (entries.size > maxEntries) throw new SnapshotOverflowError(label, maxEntries);
         }
       }
+      offset += subjects.length;
+      if (subjects.length === 0 || offset >= subjectCount) break;
     }
-    return { entries, revision };
+    return { entries: [...entries.values()], revision };
   };
 
   async function* watchIterator(input: {
