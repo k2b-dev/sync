@@ -46,6 +46,8 @@ await sync.drain({ timeoutMs: 30_000 }); // stop pulls, finish handlers, nak lef
 await connection.drain();                // the connection is yours
 ```
 
+Worker drain also waits for reserved fetch and provisioning requests across queue, job, topic, pump, and scheduler workers. An idle worker with a stalled broker request can wait for `timeoutMs` plus a 1 s settling period. In that case `sync.drain()` can report `{ timedOut: true, aborted: 0 }`: no user handler was aborted.
+
 ## The two concurrency knobs
 
 These have exactly one meaning everywhere:
@@ -286,9 +288,13 @@ await cron.runNow({ id: "cleanup", requestId: "manual-1" }); // durably accepted
 
 `misfire: "latest"` coalesces ticks that accumulated during downtime and executes only the newest retained slot — the newest accepted slot is never lost. `runNow` returning means the run is durably accepted, not that it started or finished; repeating a `requestId` deduplicates within the 120 s duplicate window (like every other idempotency key in v6).
 
+### Deletion and recovery
+
 `delete({ id })` removes the calling handle's handler, cancels the broker schedule, and removes its retained ticks, manual runs, run state, and consumer. Cleanup is idempotent even when the definition is already missing; the boolean result only reports whether a definition existed. Cleanup failures reject so the caller can retry. Other handles retain their local handlers but do not recreate a consumer while the shared definition is absent. A later `create()` with the same ID can be served by those handles. During a rolling update, an older replica may still recreate a consumer; repeat `delete()` after that replica stops to remove it.
 
-Deletion does not interrupt a running handler, which can finish and write run history after cleanup. Drain workers on all replicas before deletion if recreation needs an empty history. Concurrent deletion and consumer recovery can redeliver work or reset a consumer's pause; handlers must remain idempotent, and pause should be reapplied after lifecycle changes. A conflicting create or delete can reject with `ConflictError` and can be retried. Deletion does not reset the 120 s `requestId` duplicate window; use a new request ID for a new run after recreation.
+Deletion does not interrupt a running handler, which can finish and write run history after cleanup. Drain workers on all replicas before deletion if recreation needs an empty history. Concurrent deletion and consumer recovery can redeliver work or reset a consumer's pause; handlers must remain idempotent, and pause should be reapplied after lifecycle changes. A conflicting create or delete can reject with `ConflictError`; retry creation only if the schedule is still wanted, or retry deletion if removal is still intended. Deletion does not reset the 120 s `requestId` duplicate window; use a new request ID for a new run after recreation.
+
+A process that crashes between consumer creation and verification can leave an orphan consumer until recovery or another `delete()`. A `runNow()` racing deletion can be durably accepted and then removed without executing; coordinate these operations when every accepted run must execute. Provisioning and verification failures hold a local concurrency slot until that attempt finishes, including its retry backoff.
 
 ## Mutex
 

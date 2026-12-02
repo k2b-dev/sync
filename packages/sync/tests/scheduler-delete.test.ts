@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { JetStreamApiError, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { createSync } from "../src/sync.ts";
 import type { SyncEvent } from "../src/events.ts";
 import { consumerName, resourceIdentity, streamName, subjectRoot, subjectToken } from "../src/naming.ts";
@@ -45,6 +45,19 @@ const fixture = async () => {
   };
 };
 
+// Observe real recovery attempts rather than assuming a poll finished after a delay.
+const waitForDefinitionChecks = async (f: Awaited<ReturnType<typeof fixture>>, index = 1): Promise<void> => {
+  const nc = f.connections[index]!;
+  const request = nc.request.bind(nc);
+  let reads = 0;
+  nc.request = async (target, payload, options) => {
+    if (target.includes(".STREAM.MSG.GET.KV_") && new TextDecoder().decode(payload).includes(`.def.${subjectToken("task", "schedule id")}`)) reads += 1;
+    return request(target, payload, options);
+  };
+  try { await waitFor(() => reads >= 2); }
+  finally { nc.request = request; }
+};
+
 describe("idempotent scheduler deletion across replicas", () => {
   test("startup still rejects an existing consumer's delivery drift", () => withReplicas(async (f) => {
     await f.a.create(f.definition);
@@ -73,8 +86,8 @@ describe("idempotent scheduler deletion across replicas", () => {
     expect(await f.consumers()).toBe(1);
     expect(await f.b.delete({ id: "task" })).toBe(false);
     expect(await f.a.delete({ id: "task" })).toBe(false);
-    await Bun.sleep(3_200); // beyond two scheduler poll windows
-    expect(await f.consumers()).toBe(0);
+    await Promise.all(f.syncs.map((sync) => sync.drain()));
+    await waitFor(async () => (await f.consumers()) === 0);
   }), 30_000);
 
   test("a stale replica does not recreate a deleted schedule's consumer", () => withReplicas(async (f) => {
@@ -84,9 +97,9 @@ describe("idempotent scheduler deletion across replicas", () => {
     await f.b.process();
     await waitFor(async () => (await f.consumers()) === 1);
     expect(await f.a.delete({ id: "task" })).toBe(true);
-    await Bun.sleep(5_000); // let the other replica's pull loop recover
+    await waitForDefinitionChecks(f);
     expect(await f.b.get({ id: "task" })).toBeNull();
-    expect(await f.consumers()).toBe(0);
+    await waitFor(async () => (await f.consumers()) === 0);
   }), 30_000);
 
   test("repeated deletes without a definition or consumer are harmless", () => withReplicas(async (f) => {
@@ -95,7 +108,7 @@ describe("idempotent scheduler deletion across replicas", () => {
     await f.a.create(f.definition);
     expect(await f.a.delete({ id: "task" })).toBe(true);
     expect(await f.b.delete({ id: "task" })).toBe(false);
-    expect(await f.consumers()).toBe(0);
+    await waitFor(async () => (await f.consumers()) === 0);
     expect(await f.a.list()).toEqual([]);
   }));
 
@@ -120,7 +133,7 @@ describe("idempotent scheduler deletion across replicas", () => {
     }
     const run = await f.jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.run.${token}` });
     expect(run?.data.length ?? 0).toBe(0);
-    expect(await f.consumers()).toBe(0);
+    await waitFor(async () => (await f.consumers()) === 0);
   }), 30_000);
 
   test("delete then create on a running handle starts fresh", () => withReplicas(async (f) => {
@@ -148,8 +161,8 @@ describe("idempotent scheduler deletion across replicas", () => {
     await f.b.process();
     await waitFor(async () => (await f.consumers()) === 1);
     expect(await f.a.delete({ id: "task" })).toBe(true);
-    await Bun.sleep(3_200);
-    expect(await f.consumers()).toBe(0);
+    await waitForDefinitionChecks(f);
+    await waitFor(async () => (await f.consumers()) === 0);
     expect(await f.a.create({ ...f.definition, cron: "0 1 1 1 *" }))
       .toEqual({ created: true, updated: false });
     await f.a.runNow({ id: "task", requestId: "remote-create" });
@@ -175,6 +188,33 @@ describe("idempotent scheduler deletion across replicas", () => {
       .toThrow("different config");
   }), 30_000);
 
+  test("same-handle recreation keeps serving while the previous loop is finishing provisioning", () => withReplicas(async (f) => {
+    await f.a.create(f.definition);
+    const nc = f.connections[0]!;
+    const request = nc.request.bind(nc);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let intercepted = false;
+    nc.request = async (target, payload, options) => {
+      if (!intercepted && target.includes(`.CONSUMER.DURABLE.CREATE.${f.stream}.`)) {
+        intercepted = true; entered.resolve(); await release.promise;
+      }
+      return request(target, payload, options);
+    };
+    const worker = await f.a.process();
+    let runs = 0;
+    try {
+      await entered.promise;
+      await f.a.delete({ id: "task" });
+      await f.a.create({ ...f.definition, process: async () => { runs += 1; } });
+      release.resolve();
+      const receipt = await f.a.runNow({ id: "task", requestId: "same-loop-recreation" });
+      expect(await f.a.awaitRun({ id: "task", runId: receipt.runId, timeoutMs: 3_000 })).toEqual({ completed: true });
+      await worker.drain();
+      expect(runs).toBe(1);
+    } finally { release.resolve(); nc.request = request; }
+  }), 30_000);
+
   test("starting a stale handle after remote deletion neither provisions nor repeatedly deletes a consumer", () => withReplicas(async (f) => {
     await f.a.create(f.definition);
     await f.b.create(f.definition);
@@ -188,9 +228,9 @@ describe("idempotent scheduler deletion across replicas", () => {
     };
     try {
       const worker = await f.b.process();
-      await Bun.sleep(3_200); // more than two absent-definition polls
+      await waitForDefinitionChecks(f); // more than two absent-definition polls
       await worker.drain();
-      expect(await f.consumers()).toBe(0);
+      await waitFor(async () => (await f.consumers()) === 0);
       expect(deletes).toBe(0);
     } finally { nc.request = request; }
   }), 30_000);
@@ -227,7 +267,7 @@ describe("idempotent scheduler deletion across replicas", () => {
       expect(await f.consumers()).toBe(1);
     } finally { nc.request = request; }
     expect(await f.b.delete({ id: "task" })).toBe(false);
-    expect(await f.consumers()).toBe(0);
+    await waitFor(async () => (await f.consumers()) === 0);
   }), 30_000);
 
   test("a lost delete reply succeeds only after consumer absence is confirmed", () => withReplicas(async (f) => {
@@ -251,7 +291,7 @@ describe("idempotent scheduler deletion across replicas", () => {
     try { expect(await f.a.delete({ id: "task" })).toBe(true); }
     finally { nc.request = request; }
     expect(intercepted).toBe(true);
-    expect(await f.consumers()).toBe(0);
+    await waitFor(async () => (await f.consumers()) === 0);
   }), 30_000);
 
   for (const stage of ["verification", "consumer cleanup"] as const) {
@@ -381,6 +421,37 @@ describe("idempotent scheduler deletion across replicas", () => {
     } finally { release.resolve(); await creating; nc.request = request; }
   }), 30_000);
 
+  for (const applied of [false, true]) {
+    test(`a generic sequence deletion error is confirmed when ${applied ? "applied" : "not applied"}`, () => withReplicas(async (f) => {
+      await f.a.ready(); await f.b.ready();
+      const nc = f.connections[1]!;
+      const request = nc.request.bind(nc);
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const subject = `${subjectRoot(resourceIdentity(f.namespace, "scheduler", "shared"))}.sched.${subjectToken("task", "schedule id")}`;
+      let failed = false;
+      nc.request = async (target, payload, options) => {
+        if (target === subject) { entered.resolve(); await release.promise; }
+        if (target === `$JS.API.STREAM.MSG.DELETE.${f.stream}`) {
+          failed = true;
+          if (applied) await request(target, payload, options);
+          throw new JetStreamApiError({ code: 500, err_code: 10057, description: "message deletion failed" });
+        }
+        return request(target, payload, options);
+      };
+      const creating = f.b.create(f.definition).catch((error: unknown) => error);
+      try {
+        await entered.promise;
+        await f.a.delete({ id: "task" });
+        release.resolve();
+        expect(await creating).toMatchObject(applied ? { name: "ConflictError" } : { code: 10057 });
+        expect(failed).toBe(true);
+        expect(await f.jsm.streams.getMessage(f.stream, { last_by_subj: subject }) !== null).toBe(!applied);
+      } finally { release.resolve(); await creating; nc.request = request; }
+      await f.b.delete({ id: "task" });
+    }), 30_000);
+  }
+
   for (const late of ["clock", "manual", "tick"] as const) {
     test(`delete clears a ${late} accepted after its first cutoff and before its definition purge`, () => withReplicas(async (f) => {
       await f.a.ready();
@@ -448,7 +519,8 @@ describe("idempotent scheduler deletion across replicas", () => {
   }), 30_000);
 
   test("definition CAS prevents deleting a concurrent update", () => withReplicas(async (f) => {
-    await f.a.create(f.definition);
+    let runs = 0;
+    await f.a.create({ ...f.definition, process: async () => { runs += 1; } });
     const identity = resourceIdentity(f.namespace, "scheduler", "shared");
     const subject = `$KV.S6_SK_${identity.hash}.def.${subjectToken("task", "schedule id")}`;
     const nc = f.connections[0]!;
@@ -469,6 +541,10 @@ describe("idempotent scheduler deletion across replicas", () => {
       expect(await deletion).toMatchObject({ name: "ConflictError" });
       expect((await f.b.get({ id: "task" }))?.cron).toBe("0 1 1 1 *");
     } finally { release.resolve(); await deletion; nc.request = request; }
+    expect((await f.a.get({ id: "task" }))?.handlerAvailable).toBe(true);
+    await f.a.process();
+    await f.b.runNow({ id: "task", requestId: "after-conflict" });
+    await waitFor(() => runs === 1);
   }), 30_000);
 
   test("an absent-definition delete preserves a concurrent create and accepted manual run", () => withReplicas(async (f) => {
@@ -501,6 +577,104 @@ describe("idempotent scheduler deletion across replicas", () => {
     } finally { release.resolve(); await deletion.catch(() => {}); nc.request = request; }
   }), 30_000);
 
+  test("an absent-definition purge preserves accepted work for a recreated consumer", () => withReplicas(async (f) => {
+    await f.a.create({ ...f.definition, id: "unrelated" });
+    await f.b.ready();
+    const nc = f.connections[0]!;
+    const request = nc.request.bind(nc);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let intercepted = false;
+    nc.request = async (target, payload, options) => {
+      if (!intercepted && target === `$JS.API.STREAM.PURGE.${f.stream}`) {
+        intercepted = true; entered.resolve(); await release.promise;
+      }
+      return request(target, payload, options);
+    };
+    let runs = 0;
+    const deleting = f.a.delete({ id: "task" });
+    try {
+      await entered.promise;
+      await f.b.create({ ...f.definition, process: async () => { runs += 1; } });
+      await f.b.pause({ id: "task" });
+      const receipt = await f.b.runNow({ id: "task", requestId: "accepted-during-delete" });
+      release.resolve();
+      expect(await deleting).toBe(false);
+      await f.b.resume({ id: "task" });
+      const worker = await f.b.process();
+      expect(await f.b.awaitRun({ id: "task", runId: receipt.runId, timeoutMs: 3_000 })).toEqual({ completed: true });
+      await worker.drain();
+      expect(runs).toBe(1);
+    } finally { release.resolve(); await deleting; nc.request = request; }
+  }), 30_000);
+
+  test("an outstanding pull on a departing handle returns recreated work", () => withReplicas(async (f) => {
+    await f.a.create(f.definition);
+    await f.a.process();
+    await waitFor(async () => (await f.consumers()) === 1);
+    await waitFor(async () => (await f.jsm.consumers.info(f.stream, f.durable)).num_waiting > 0);
+    const nc = f.connections[0]!;
+    const request = nc.request.bind(nc);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const settlements = f.connections[1]!.subscribe("$JS.ACK.>");
+    const settled = (async () => {
+      for await (const msg of settlements) if (msg.subject.includes(f.stream)) return msg.string();
+    })();
+    await f.connections[1]!.flush();
+    let intercepted = false;
+    nc.request = async (target, payload, options) => {
+      if (!intercepted && target === `$JS.API.STREAM.PURGE.${f.stream}`) {
+        intercepted = true; entered.resolve(); await release.promise;
+      }
+      return request(target, payload, options);
+    };
+    let runs = 0;
+    const deleting = f.a.delete({ id: "task" });
+    try {
+      await entered.promise;
+      await f.b.create({ ...f.definition, process: async () => { runs += 1; } });
+      const receipt = await f.b.runNow({ id: "task", requestId: "departing-pull" });
+      expect(await settled).toBe("-NAK");
+      release.resolve();
+      await deleting;
+      await f.b.process();
+      expect(await f.b.awaitRun({ id: "task", runId: receipt.runId, timeoutMs: 3_000 })).toEqual({ completed: true });
+      expect(runs).toBe(1);
+    } finally { release.resolve(); await deleting; nc.request = request; settlements.unsubscribe(); await settled; }
+  }), 30_000);
+
+  test("deletion clears a real broker tick arriving after its cutoff and before clock removal", () => withReplicas(async (f) => {
+    await f.a.create(f.definition);
+    const root = subjectRoot(resourceIdentity(f.namespace, "scheduler", "shared"));
+    const token = subjectToken("task", "schedule id");
+    const schedule = `${root}.sched.${token}`;
+    const tick = `${root}.tick.${token}`;
+    const message = (await f.jsm.streams.getMessage(f.stream, { last_by_subj: schedule }))!;
+    await jetstream(f.connections[1]!).publish(schedule, message.data, {
+      schedule: { specification: { every: "1s" }, target: tick, rollup: "sub" },
+    });
+    const nc = f.connections[0]!;
+    const request = nc.request.bind(nc);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    nc.request = async (target, payload, options) => {
+      if (target === `$JS.API.STREAM.PURGE.${f.stream}` && JSON.parse(new TextDecoder().decode(payload)).filter === schedule) {
+        entered.resolve(); await release.promise;
+      }
+      return request(target, payload, options);
+    };
+    const deleting = f.a.delete({ id: "task" });
+    try {
+      await entered.promise;
+      const before = (await f.jsm.streams.info(f.stream)).state.last_seq;
+      await waitFor(async () => ((await f.jsm.streams.getMessage(f.stream, { last_by_subj: tick }))?.seq ?? 0) > before);
+      release.resolve();
+      expect(await deleting).toBe(true);
+      expect(await f.jsm.streams.getMessage(f.stream, { last_by_subj: tick })).toBeNull();
+    } finally { release.resolve(); await deleting; nc.request = request; }
+  }), 30_000);
+
   for (const control of ["pause", "resume"] as const) {
     test(`${control} cannot leave a consumer created after deletion`, () => withReplicas(async (f) => {
       await f.a.create(f.definition);
@@ -526,7 +700,7 @@ describe("idempotent scheduler deletion across replicas", () => {
         // Stream INFO can briefly retain the old local consumer count after
         // consumer INFO has confirmed removal of the clustered assignment.
         await waitFor(async () => (await f.consumers()) === 0);
-        expect(await f.consumers()).toBe(0);
+        await waitFor(async () => (await f.consumers()) === 0);
       } finally { release.resolve(); await result; nc.request = request; }
     }), 30_000);
   }
@@ -561,7 +735,7 @@ describe("idempotent scheduler deletion across replicas", () => {
       release.resolve(); await deleting;
       f.connections.forEach((nc, index) => { nc.request = requests[index]!; });
     }
-    expect(await f.consumers()).toBe(0);
+    await waitFor(async () => (await f.consumers()) === 0);
     const bucket = `KV_S6_SK_${resourceIdentity(f.namespace, "scheduler", "shared").hash}`;
     const before = (await f.jsm.streams.info(bucket)).state.messages;
     for (let i = 0; i < 3; i++) expect(await f.a.delete({ id: `never-created-${i}` })).toBe(false);
@@ -619,7 +793,7 @@ describe("idempotent scheduler deletion across replicas", () => {
       } finally { nc.request = request; nc.publish = publish; }
       await f.a.delete({ id: "task" });
       expect(await f.a.get({ id: "task" })).toBeNull();
-      expect(await f.consumers()).toBe(0);
+      await waitFor(async () => (await f.consumers()) === 0);
       const root = subjectRoot(identity);
       for (const kind of ["sched", "tick", "run"]) {
         expect(await f.jsm.streams.getMessage(f.stream, { last_by_subj: `${root}.${kind}.${subjectToken("task", "schedule id")}` })).toBeNull();
@@ -652,7 +826,7 @@ describe("idempotent scheduler deletion across replicas", () => {
       } finally { nc.request = request; }
       expect(await f.a.delete({ id: "task" })).toBe(false);
       expect(await f.a.get({ id: "task" })).toBeNull();
-      expect(await f.consumers()).toBe(0);
+      await waitFor(async () => (await f.consumers()) === 0);
     }), 30_000);
   }
 
@@ -694,8 +868,8 @@ describe("idempotent scheduler deletion across replicas", () => {
           expect(await f.consumers()).toBe(1);
         } else {
           await waitFor(async () => (await f.consumers()) === 0);
-          await Bun.sleep(3_200);
-          expect(await f.consumers()).toBe(0);
+          await waitForDefinitionChecks(f);
+          await waitFor(async () => (await f.consumers()) === 0);
         }
       } finally {
         release.resolve();

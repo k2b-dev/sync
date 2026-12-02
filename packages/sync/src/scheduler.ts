@@ -82,7 +82,7 @@ export type ScheduleInfo = {
 
 export type Scheduler = {
   ready(): Promise<void>;
-  /** Retry on ConflictError when deletion races creation; broker failures reject. */
+  /** Retry on ConflictError only if the schedule is still wanted; broker failures reject. */
   create(config: ScheduleDefinition): Promise<{ created: boolean; updated: boolean }>;
   /** Serve locally created schedules. Like every process(), returns a Worker. */
   process(options?: ProcessOptions): Promise<Worker>;
@@ -333,8 +333,9 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     catch (error) {
       // Concurrent deletes and schedule rollups can already have removed it.
       if (!(error instanceof JetStreamApiError) || ![10043, 10057].includes(error.code)) throw error;
-      // 10043 can also wrap a storage failure; confirm the target is gone.
-      if (error.code === 10043 && await ctx.jsm.streams.getMessage(stream, { seq: sequence }) !== null) throw error;
+      // 10043 means sequence not found; 10057 wraps deletion failures.
+      // Confirm either response, so a storage failure cannot hide a clock.
+      if (await ctx.jsm.streams.getMessage(stream, { seq: sequence }) !== null) throw error;
     }
   };
 
@@ -438,11 +439,11 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     return { created: didCreate, updated: didUpdate };
   };
 
-  const deleteScheduleConsumer = async (scheduleId: string): Promise<void> => {
+  const deleteScheduleConsumer = async (scheduleId: string, preserveRecreated = true): Promise<void> => {
     const ctx = await runtime.context();
     const deadline = performance.now() + (ctx.jsm.getOptions().timeout ?? 0);
     for (;;) {
-      if (await loadDef(scheduleId, true) !== null) return;
+      if (preserveRecreated && await loadDef(scheduleId, true) !== null) return;
       let failure: unknown;
       try {
         await ctx.jsm.consumers.delete(stream, consumerName(identity, scheduleId));
@@ -483,24 +484,28 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
       }
     }
     if (registry.get(input.id) === registered) registry.delete(input.id);
-    // Include work accepted before the definition purge, unless a newer
-    // definition now owns it. A late creator checks its own publication too.
-    const secondSequence = (await ctx.jsm.streams.info(stream)).state.last_seq;
-    const head = await loadDef(input.id, true);
-    const lastSequence = head === null ? secondSequence : firstSequence;
-    // NATS 2.14.0/1 treat filtered seq:1 purges as unbounded. Empty streams
-    // need no purge, and skipping also preserves a concurrent first create.
-    if (lastSequence > 0) {
-      const cutoff = lastSequence + 1;
-      for (const filter of [schedSubject(input.id), tickSubject(input.id), manualSubject(input.id)]) {
-        await ctx.jsm.streams.purge(stream, { filter, seq: cutoff });
+    // Remove the old clock first; otherwise a final tick could land after
+    // our work cutoff. Keep any clock owned by a concurrent recreation.
+    const clockSequence = (await ctx.jsm.streams.info(stream)).state.last_seq;
+    const clockHead = await loadDef(input.id, true);
+    const clockCutoff = clockHead === null ? clockSequence : firstSequence;
+    // NATS 2.14.0/1 treat filtered seq:1 purges as unbounded.
+    if (clockCutoff > 0) await ctx.jsm.streams.purge(stream, { filter: schedSubject(input.id), seq: clockCutoff + 1 });
+    const workSequence = (await ctx.jsm.streams.info(stream)).state.last_seq;
+    const workHead = await loadDef(input.id, true);
+    const workCutoff = workHead === null ? workSequence : firstSequence;
+    if (workCutoff > 0) {
+      for (const filter of [tickSubject(input.id), manualSubject(input.id)]) {
+        await ctx.jsm.streams.purge(stream, { filter, seq: workCutoff + 1 });
       }
     }
     if (run.data !== null) {
       try { await store.purge(runKey(input.id), { previousSeq: run.revision }); }
       catch (error) { if (!isCasConflict(error)) throw error; }
     }
-    if (await loadDef(input.id, true) === null) await deleteScheduleConsumer(input.id);
+    // A filtered purge can advance a consumer past retained new work. Reset
+    // it even after recreation: recovery uses DeliverPolicy.All to replay it.
+    await deleteScheduleConsumer(input.id, false);
     return existing !== null;
   };
 
@@ -566,10 +571,15 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
 
   const handleTick = async (scheduleId: string, msg: JsMsg, signal: AbortSignal): Promise<void> => {
     const definition = registry.get(scheduleId);
-    const existing = await loadDef(scheduleId);
-    if (definition === undefined || existing === null) {
-      // Deleted or foreign schedule: drop the tick permanently.
+    const existing = await loadDef(scheduleId, definition === undefined);
+    if (existing === null) {
       msg.term();
+      return;
+    }
+    if (definition === undefined) {
+      // An outstanding pull on a departing handle can receive work for a
+      // recreated schedule. Leave it for a replica with a registered handler.
+      msg.nak();
       return;
     }
     let payload: { trigger?: string; requestId?: string };
