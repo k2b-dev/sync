@@ -333,6 +333,8 @@ for await (const ev of e.watch({ tenantId?, prefix?, after?, signal? })) {
 // snapshot/watch entries carry updatedAt only; expiresAt exists on upsert results.
 ```
 
+Snapshots support one server subject-index page, including live keys and recent markers. They throw `SubjectIndexOverflowError` before yielding a partial list when the filtered index exceeds the server limit. Concurrent renewal cannot hide a continuously live key within that page. Explicit DEL markers expire after the watch-resume window; see the README for the one-time bounded cleanup of TTL-less markers written by older releases.
+
 ## objectStore
 
 ```ts
@@ -410,7 +412,7 @@ runtime returns `false` without renewing or emitting a loss event.
 
 ## Errors
 
-`SyncError` base; `SyncLifecycleError`, `UnsupportedServerError`, `InvalidNameError` (name/bounds violations), `SyncUsageError` (API misuse: mutually exclusive options, reader on partitioned queues, foreign ObjectRef, reserved metadata, invalid cron), `NotFoundError` (missing dead letter / schedule), `ConflictingResourceDeclarationError`, `ResourceIdentityCollisionError`, `ResourceDriftError { resource, differences }`, `PayloadTooLargeError { actualBytes, maxBytes }`, `ObjectTooLargeError`, `StaleDeliveryError`, `RetentionGapError { requested, firstAvailable, resumeAfter }`, `CursorMismatchError`, `BatchSubmitError { accepted, duplicates }`, `StoreFullError` (queue/job with `whenFull: "reject"` at its limit; nothing accepted), `ConflictError` (lost expectedAfter or schedule create/delete race), `SnapshotOverflowError { maxEntries }`. Config validation throws plain `RangeError`; empty namespace/application throws `SyncLifecycleError`; non-serializable payloads throw `TypeError`.
+`SyncError` base; `SyncLifecycleError`, `UnsupportedServerError`, `InvalidNameError` (name/bounds violations), `SyncUsageError` (API misuse: mutually exclusive options, reader on partitioned queues, foreign ObjectRef, reserved metadata, invalid cron), `NotFoundError` (missing dead letter / schedule), `ConflictingResourceDeclarationError`, `ResourceIdentityCollisionError`, `ResourceDriftError { resource, differences }`, `PayloadTooLargeError { actualBytes, maxBytes }`, `ObjectTooLargeError`, `StaleDeliveryError`, `RetentionGapError { requested, firstAvailable, resumeAfter }`, `CursorMismatchError`, `BatchSubmitError { accepted, duplicates }`, `StoreFullError` (queue/job with `whenFull: "reject"` at its limit; nothing accepted), `ConflictError` (lost expectedAfter or schedule create/delete race), `SnapshotOverflowError { maxEntries }`, `SubjectIndexOverflowError { bucket, total, limit }` (a KV listing exceeds one server page; no partial keys are returned). Config validation throws plain `RangeError`; empty namespace/application throws `SyncLifecycleError`; non-serializable payloads throw `TypeError`.
 
 ## NATS feature map
 

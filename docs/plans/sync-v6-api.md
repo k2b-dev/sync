@@ -1242,7 +1242,12 @@ final for v6:
    queues would break serial-per-partition semantics; `process()` covers them.
 7. **Ephemeral TTLs are second-resolution** (NATS per-message TTL minimum 1s;
    values round up). `touch()` republishes the last value with a fresh TTL.
-   Bounded snapshots throw `SnapshotOverflowError` beyond `maxEntries`.
+   Bounded snapshots throw `SnapshotOverflowError` beyond `maxEntries`. KV
+   enumeration supports one server subject page and throws
+   `SubjectIndexOverflowError` before returning a partial result. Explicit
+   deletes discard earlier revisions and retain a DEL marker only for the
+   watch-resume window; old TTL-less markers require one-time maintenance
+   (see the README).
 8. **`submitMany` byte backpressure.** In addition to `publishConcurrency`,
    `maxPendingBytes` (default 8 MiB) bounds in-flight encoded publish bytes.
 9. **Pump additions.** `leaseMs` (default 60 s, min 2 s) tunes crash-takeover

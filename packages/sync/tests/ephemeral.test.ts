@@ -1,9 +1,13 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { NatsConnection } from "@nats-io/nats-core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { Kvm } from "@nats-io/kv";
+import { purgeEphemeralDeletes } from "../../../scripts/purge-ephemeral-deletes.ts";
 import { createSync } from "../src/sync.ts";
 import type { Sync } from "../src/sync.ts";
 import { SnapshotOverflowError } from "../src/errors.ts";
 import type { EphemeralEvent } from "../src/ephemeral.ts";
+import { subjectToken } from "../src/naming.ts";
 import { connectToCluster } from "./cluster.ts";
 import { cleanupNamespaces, testNamespace, waitFor } from "./helpers.ts";
 
@@ -140,6 +144,81 @@ describe("ephemeral state", () => {
 });
 
 describe("hardening regressions", () => {
+  test("one-off legacy delete cleanup is bounded, age-gated and preserves a concurrent renewal", async () => {
+    const state = sync.ephemeral<number>({ id: "legacy-delete-cleanup", ttlMs: 1_000, history: 3, replicas: 1 });
+    await state.ready();
+    const resource = (await sync.resources()).find((entry) => entry.id === "legacy-delete-cleanup")!;
+    const stream = resource.natsNames[0]!;
+    const bucket = stream.slice(3);
+    const jsm = await jetstreamManager(nc);
+    const store = await new Kvm(nc).open(bucket, { allow_direct: false });
+    const rawKey = (key: string) => `t.${subjectToken("default", "tenantId")}.k.${subjectToken(key, "key")}`;
+    for (const key of ["old", "raced", "revived"]) {
+      await state.upsert({ key, value: 1, ttlMs: 60_000 });
+      await store.delete(rawKey(key)); // Old releases wrote DEL without Nats-TTL.
+    }
+    await state.upsert({ key: "revived", value: 2, ttlMs: 60_000 });
+    const old = await jsm.streams.getMessage(stream, { last_by_subj: `$KV.${bucket}.${rawKey("raced")}` });
+    await waitFor(() => Date.now() > old.time.getTime() + 1_000);
+    await state.upsert({ key: "fresh", value: 3, ttlMs: 60_000 });
+    await store.delete(rawKey("fresh"));
+    await expect(purgeEphemeralDeletes(nc, bucket, 1, true)).rejects.toThrow("nothing purged");
+    expect(await purgeEphemeralDeletes(nc, bucket, 4)).toMatchObject({ scanned: 4, candidates: 2, purged: 0, applied: false });
+    const request = nc.request.bind(nc);
+    const requests = spyOn(nc, "request").mockImplementation(async (...args) => {
+      if (args[0].endsWith(`.STREAM.PURGE.${stream}`)) {
+        const purge = JSON.parse(typeof args[1] === "string" ? args[1] : new TextDecoder().decode(args[1]));
+        if (purge.filter === `$KV.${bucket}.${rawKey("raced")}`) {
+          await state.upsert({ key: "raced", value: 7, ttlMs: 60_000 });
+        }
+      }
+      return request(...args);
+    });
+    try {
+      expect(await purgeEphemeralDeletes(nc, bucket, 4, true)).toMatchObject({ candidates: 2, applied: true });
+    } finally { requests.mockRestore(); }
+    expect(await store.get(rawKey("old"))).toBeNull();
+    expect((await store.get(rawKey("fresh")))?.operation).toBe("DEL");
+    expect((await state.snapshot()).entries.map((entry) => [entry.key, entry.value]).toSorted()).toEqual([["raced", 7], ["revived", 2]]);
+  }, 15_000);
+
+  test("delete markers resume as deletes then leave the subject index and snapshot read path", async () => {
+    const state = sync.ephemeral<number>({ id: "delete-marker-ttl", ttlMs: 2_000, history: 3, replicas: 1 });
+    // Past values outlive the DEL marker: deletion must discard their history
+    // instead of allowing an old PUT to reappear after the marker expires.
+    for (let index = 0; index < 8; index++) await state.upsert({ key: `gone/${index}`, value: index, ttlMs: 60_000 });
+    await state.upsert({ key: "live", value: 1, ttlMs: 60_000 });
+    const before = await state.snapshot();
+    for (let index = 0; index < 8; index++) await state.delete({ key: `gone/${index}` });
+    const controller = new AbortController();
+    const events: EphemeralEvent<number>[] = [];
+    try {
+      for await (const event of state.watch({ after: before.revision, signal: controller.signal })) {
+        events.push(event);
+        if (events.length === 8) { controller.abort(); break; }
+      }
+    } finally { controller.abort(); }
+    expect(events.map((event) => event.type)).toEqual(Array(8).fill("delete"));
+    const resource = (await sync.resources()).find((entry) => entry.id === "delete-marker-ttl")!;
+    const stream = resource.natsNames[0]!;
+    const jsm = await jetstreamManager(nc);
+    const marker = await jsm.streams.getMessage(stream, { seq: Number(before.revision) + 1 });
+    expect(marker.header.get("Nats-TTL")).toBe("2s");
+    expect(marker.header.get("Nats-Marker-Reason")).toBe("Remove");
+    // Wait for server expiry, not a local sleep that assumes timer delivery.
+    await waitFor(async () => (await jsm.streams.info(stream)).state.num_subjects === 1, 15_000);
+    const request = nc.request.bind(nc);
+    let valueReads = 0;
+    const requests = spyOn(nc, "request").mockImplementation((...args) => {
+      if (args[0].endsWith(`.STREAM.MSG.GET.${stream}`)) valueReads++;
+      return request(...args);
+    });
+    try {
+      expect((await state.snapshot()).entries.map((entry) => entry.key)).toEqual(["live"]);
+      expect(valueReads).toBe(1);
+    } finally { requests.mockRestore(); }
+  }, 20_000);
+
   test("snapshots keep a live key during concurrent touches and upserts", async () => {
     const state = sync.ephemeral<number>({ id: "snapshot-renewal", ttlMs: 180_000, replicas: 1 });
     await state.upsert({ key: "live", value: 1 });

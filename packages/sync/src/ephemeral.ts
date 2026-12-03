@@ -1,6 +1,6 @@
 import type { KV } from "@nats-io/kv";
 import { decodeJson, encodeJson } from "./codec.ts";
-import { kvCasPut, kvPut, kvSubjectKeys } from "./kv.ts";
+import { kvCasPut, kvDelete, kvPut, kvSubjectKeys } from "./kv.ts";
 import { CursorMismatchError, SnapshotOverflowError, asError } from "./errors.ts";
 import { assertName, assertSubjectLength, decodeSubjectToken, kvBucketName, resourceIdentity, subjectToken } from "./naming.ts";
 import { ensureKv, toStorageType } from "./resources.ts";
@@ -78,6 +78,7 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
   const storage = toStorageType(runtime.defaults.storage);
   const bucket = kvBucketName(identity);
   const label = `ephemeral ${config.id}`;
+  const markerTTL = Math.max(config.ttlMs, 1_000);
 
   let kv: KV | null = null;
 
@@ -93,7 +94,7 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
         replicas,
         storage,
         // Expiry markers must outlive watch resume windows; tie them to the TTL.
-        markerTTL: Math.max(config.ttlMs, 1_000),
+        markerTTL,
       });
     },
     summary: async (ctx: ProvisionContext) => {
@@ -196,7 +197,8 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     const rawKey = kvKey(tenantId, input.key);
     const entry = await store.get(rawKey);
     if (entry === null || entry.operation !== "PUT") return false;
-    await store.delete(rawKey);
+    const ctx = await runtime.context();
+    await kvDelete(ctx, bucket, rawKey, `${Math.ceil(markerTTL / 1_000)}s`);
     return true;
   };
 
