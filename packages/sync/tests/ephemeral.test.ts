@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { NatsConnection } from "@nats-io/nats-core";
 import { createSync } from "../src/sync.ts";
 import type { Sync } from "../src/sync.ts";
@@ -105,6 +105,31 @@ describe("ephemeral state", () => {
     expect(stale[0]!.type).toBe("resync_required");
   }, 20_000);
 
+  test("snapshot bounds count live entries and omit tombstones", async () => {
+    const state = sync.ephemeral<number>({ id: "snapshot-tombstones", ttlMs: 60_000, maxEntries: 2 });
+    // Cross the snapshot's value-fetch chunk while keeping only two live keys.
+    for (let index = 0; index < 35; index++) {
+      const key = `old/${index}`;
+      await state.upsert({ key, value: index });
+      await state.delete({ key });
+    }
+    await state.upsert({ key: "live/a", value: 1 });
+    await state.upsert({ key: "live/b", value: 2 });
+    const request = nc.request.bind(nc);
+    // A follower can still return a pre-delete PUT. The operation check for
+    // subjects from the leader's index must therefore read the leader too.
+    const replicaRead = spyOn(nc, "request").mockImplementation((...args) => {
+      if (args[0].includes(".DIRECT.GET.")) throw new Error("snapshot read a possibly stale replica");
+      return request(...args);
+    });
+    try {
+      expect((await state.snapshot()).entries.map((entry) => entry.key).toSorted()).toEqual(["live/a", "live/b"]);
+      await state.upsert({ key: "other/c", value: 3 });
+      expect((await state.snapshot({ prefix: "live/" })).entries).toHaveLength(2);
+      await expect(state.snapshot()).rejects.toBeInstanceOf(SnapshotOverflowError);
+    } finally { replicaRead.mockRestore(); }
+  });
+
   test("bounded snapshot overflows explicitly", async () => {
     const tiny = sync.ephemeral<number>({ id: "tiny", ttlMs: 60_000, maxEntries: 2 });
     await tiny.upsert({ key: "a", value: 1 });
@@ -115,6 +140,32 @@ describe("ephemeral state", () => {
 });
 
 describe("hardening regressions", () => {
+  test("snapshots keep a live key during concurrent touches and upserts", async () => {
+    const state = sync.ephemeral<number>({ id: "snapshot-renewal", ttlMs: 180_000, replicas: 1 });
+    await state.upsert({ key: "live", value: 1 });
+    let stopped = false;
+    let writerError: unknown;
+    // Both renewal paths replace history-one revisions without ever deleting
+    // the key. Expiry is well beyond this test's whole budget.
+    const writer = (async () => {
+      while (!stopped) {
+        expect(await state.touch({ key: "live" })).toBe(true);
+        if (!stopped) await state.upsert({ key: "live", value: 1 });
+      }
+    })().catch((error) => { writerError = error; stopped = true; });
+    try {
+      for (let sample = 0; sample < 120; sample++) {
+        const snapshot = await state.snapshot();
+        const present = new Set(snapshot.entries.map((entry) => entry.key));
+        expect([...present], `snapshot ${sample} during renewal`).toEqual(["live"]);
+      }
+    } finally {
+      stopped = true;
+      await writer;
+    }
+    if (writerError !== undefined) throw writerError;
+  }, 30_000);
+
   test("touch never reverts a concurrent upsert (CAS heartbeat)", async () => {
     const state = sync.ephemeral<{ v: number }>({ id: "touch-cas", ttlMs: 60_000 });
     await state.upsert({ key: "hot", value: { v: 0 } });

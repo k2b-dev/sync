@@ -1,4 +1,6 @@
 import { JetStreamApiError } from "@nats-io/jetstream";
+import type { ApiError, StreamInfo } from "@nats-io/jetstream";
+import type { NatsConnection } from "@nats-io/nats-core";
 import { headers as natsHeaders } from "@nats-io/nats-core";
 import { asError } from "./errors.ts";
 import type { ProvisionContext } from "./resources.ts";
@@ -83,3 +85,37 @@ export const kvReadAuthoritative = async (
     return { data: null, revision: 0 };
   }
 };
+
+/**
+ * Enumerate stored KV subjects, including tombstones; callers read the latest
+ * value and filter its operation. Replacing a revision keeps its subject in
+ * the stream index, unlike LastPerSubject's transient pending counter (#26).
+ */
+export async function* kvSubjectKeys(
+  nc: NatsConnection,
+  ctx: ProvisionContext,
+  bucket: string,
+  filter: string,
+): AsyncGenerator<string> {
+  const prefix = `$KV.${bucket}.`;
+  const timeout = ctx.js.getOptions().timeout;
+  let offset = 0;
+  let total: number | undefined;
+  do {
+    // streams.info() joins every page in memory. Request one protocol page
+    // at a time instead (NATS caps subject details per response).
+    const response = await nc.request(
+      `${ctx.js.apiPrefix}.STREAM.INFO.KV_${bucket}`,
+      JSON.stringify({ subjects_filter: `${prefix}${filter}`, offset }),
+      timeout === undefined ? undefined : { timeout },
+    );
+    const info = response.json<StreamInfo & { error?: ApiError }>();
+    if (info.error !== undefined) throw new JetStreamApiError(info.error);
+    const subjects = Object.keys(info.state.subjects ?? {});
+    // Concurrent new keys cannot extend this enumeration indefinitely.
+    total ??= info.total ?? subjects.length;
+    if (subjects.length === 0) return;
+    for (const subject of subjects) yield subject.slice(prefix.length);
+    offset += subjects.length;
+  } while (offset < total);
+}

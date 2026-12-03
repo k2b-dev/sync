@@ -1,6 +1,6 @@
 import type { KV } from "@nats-io/kv";
 import { decodeJson, encodeJson } from "./codec.ts";
-import { kvCasPut, kvPut } from "./kv.ts";
+import { kvCasPut, kvPut, kvSubjectKeys } from "./kv.ts";
 import { CursorMismatchError, SnapshotOverflowError, asError } from "./errors.ts";
 import { assertName, assertSubjectLength, decodeSubjectToken, kvBucketName, resourceIdentity, subjectToken } from "./naming.ts";
 import { ensureKv, toStorageType } from "./resources.ts";
@@ -206,24 +206,22 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     const store = await getKv();
     const status = await store.status();
     const revision = String(status.streamInfo.state.last_seq);
-    const keys = await store.keys(tenantFilter(tenantId));
+    const ctx = await runtime.context();
+    // The subject index includes tombstones. Read their latest operation on
+    // the leader; a lagging direct-read replica could still return a PUT.
+    const reader = await ctx.kvm.open(bucket, { allow_direct: false });
     const rawKeys: string[] = [];
-    for await (const rawKey of keys) {
-      const key = decodeKvKey(rawKey);
-      if (key === null) continue;
-      if (input.prefix !== undefined && !key.startsWith(input.prefix)) continue;
-      rawKeys.push(rawKey);
-      // Bound the snapshot before fetching any values.
-      if (rawKeys.length > maxEntries) throw new SnapshotOverflowError(label, maxEntries);
-    }
     const entries: EphemeralEntry<T>[] = [];
-    const chunkSize = 32;
-    for (let i = 0; i < rawKeys.length; i += chunkSize) {
-      const chunk = rawKeys.slice(i, i + chunkSize);
-      const fetched = await Promise.all(chunk.map((rawKey) => store.get(rawKey)));
+    let liveKeys = 0;
+    const fetchChunk = async (): Promise<void> => {
+      const chunk = rawKeys.splice(0);
+      const fetched = await Promise.all(chunk.map((rawKey) => reader.get(rawKey)));
       for (let j = 0; j < chunk.length; j++) {
         const entry = fetched[j];
         if (entry === null || entry === undefined || entry.operation !== "PUT") continue;
+        // Subject metadata also contains tombstones. Count only live keys,
+        // with at most one chunk of values held beyond the snapshot bound.
+        if (++liveKeys > maxEntries) throw new SnapshotOverflowError(label, maxEntries);
         try {
           entries.push(toEntry(chunk[j]!, decodeJson<T>(entry.value), entry.revision, entry.created, null));
         } catch (error) {
@@ -231,7 +229,15 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
           runtime.events.emit({ type: "handler_error", resource: config.id, kind: "ephemeral", error: asError(error).message });
         }
       }
+    };
+    for await (const rawKey of kvSubjectKeys(runtime.nc, ctx, bucket, tenantFilter(tenantId))) {
+      const key = decodeKvKey(rawKey);
+      if (key === null) continue;
+      if (input.prefix !== undefined && !key.startsWith(input.prefix)) continue;
+      rawKeys.push(rawKey);
+      if (rawKeys.length === 32) await fetchChunk();
     }
+    if (rawKeys.length > 0) await fetchChunk();
     return { entries, revision };
   };
 

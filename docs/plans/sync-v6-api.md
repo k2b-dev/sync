@@ -1293,8 +1293,8 @@ changes before the first release:
    with every other idempotency key. `delete()` drops the schedule's retained
    ticks so re-creation cannot resurrect processed history.
 9. **Ephemeral `touch()` is CAS-guarded** (a heartbeat can never revert a
-   concurrent upsert); read paths omit `expiresAt`; snapshots bound work
-   before fetching values.
+   concurrent upsert); read paths omit `expiresAt`; snapshots bound retained
+   entries and fetch values in bounded chunks.
 10. **Object store reads are honest.** Infrastructure errors propagate instead
     of reading as "object gone"; `get()` bodies carry an idle watchdog
     (default 30 s) so purged/replaced objects error instead of hanging;

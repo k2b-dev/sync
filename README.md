@@ -365,6 +365,8 @@ for await (const event of registry.watch({ after: snap.revision })) {
 
 A watch without `after` starts by replaying the current entries as upserts, then streams changes. If the watch revision fell out of history, one explicit `resync_required` event is emitted and the watch ends — take a fresh snapshot; Sync never silently skips ahead. TTLs round up to whole seconds (NATS minimum 1s); entries read back via snapshot/watch report `updatedAt` and omit `expiresAt` (a reader cannot know custom per-key TTLs).
 
+Snapshots enumerate stored subjects rather than a last-per-subject consumer's pending count, so a concurrent `touch()` or PUT cannot hide a continuously live key. They fetch current values from the stream leader in chunks of 32, omit deleted/expired entries, and throw `SnapshotOverflowError` beyond `maxEntries`. Enumeration retains one server-bounded subject page at a time; it does not provide an atomic transaction across concurrent additions and removals. The returned revision is captured before enumeration so a subsequent watch can replay changes made during the snapshot. Scheduler listing and pump reconciliation use the same subject enumeration.
+
 ## Object store
 
 Explicit large-artifact storage. Sync **never** auto-offloads oversized payloads — you upload explicitly and pass the returned `ObjectRef` (a plain JSON value) through queues and jobs.

@@ -7,7 +7,7 @@ import { decodeJson, encodeJson } from "./codec.ts";
 import type { JsonValue } from "./codec.ts";
 import { confirmedAck, emitRun, runPullLoop, settleSuccess } from "./consume.ts";
 import { ConflictError, NotFoundError, SyncUsageError, asError } from "./errors.ts";
-import { isCasConflict, kvReadAuthoritative } from "./kv.ts";
+import { isCasConflict, kvReadAuthoritative, kvSubjectKeys } from "./kv.ts";
 import { assertName, consumerName, resourceIdentity, streamName, subjectRoot, subjectToken, decodeSubjectToken } from "./naming.ts";
 import { ensureConsumer, ensureKv, ensureStream, setConsumerPause, toStorageType } from "./resources.ts";
 import type { ProvisionContext } from "./resources.ts";
@@ -577,12 +577,12 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
 
   const list: Scheduler["list"] = async () => {
     runtime.assertActive();
-    const store = await getKv();
+    await getKv();
     const infos: ScheduleInfo[] = [];
-    const keys = await store.keys("def.>");
-    for await (const rawKey of keys) {
+    const ctx = await runtime.context();
+    for await (const rawKey of kvSubjectKeys(runtime.nc, ctx, bucket, "def.>")) {
       const id = decodeSubjectToken(rawKey.slice("def.".length));
-      const existing = await loadDef(id);
+      const existing = await loadDef(id, true);
       if (existing !== null) infos.push(await toInfo(existing.record));
     }
     return infos.toSorted((a, b) => a.id.localeCompare(b.id));
