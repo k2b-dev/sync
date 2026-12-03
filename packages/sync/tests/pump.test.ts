@@ -1,9 +1,12 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { jetstreamManager } from "@nats-io/jetstream";
+import type { StreamInfoRequestOptions } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/nats-core";
 import { createSync } from "../src/sync.ts";
 import type { Sync } from "../src/sync.ts";
-import { connectToCluster } from "./cluster.ts";
+import type { SyncEvent } from "../src/events.ts";
+import { SubjectIndexOverflowError } from "../src/errors.ts";
+import { connectToCluster, uniqueName } from "./cluster.ts";
 import { cleanupNamespaces, testNamespace, waitFor } from "./helpers.ts";
 
 type Input = { total: number };
@@ -37,6 +40,49 @@ afterAll(async () => {
 });
 
 describe("pump", () => {
+  test("a startup reconciliation overflow is reported without blocking queued work", async () => {
+    const events: SyncEvent[] = [];
+    const instance = createSync({ connection: nc, namespace, application: "tests", observe: (event) => { events.push(event); } });
+    const dispatched: string[] = [];
+    const pump = instance.pump<Input, number, Item>({
+      id: "startup-overflow", pull: pagedPull(1),
+      dispatch: async ({ item }) => { dispatched.push(item.key); },
+    });
+    await pump.start({ key: "queued", input: { total: 1 } });
+    const resource = (await instance.resources()).find((entry) => entry.id === "startup-overflow")!;
+    const stream = resource.natsNames.find((name) => name.startsWith("KV_"))!;
+    const bucket = stream.slice(3);
+    const jsm = await jetstreamManager(nc);
+    const info = await jsm.streams.info(stream);
+    const api = uniqueName("PUMP_INDEX_OVERFLOW");
+    const sub = nc.subscribe(`${api}.STREAM.INFO.${stream}`, {
+      callback: (_error, message) => {
+        const request = message.json<StreamInfoRequestOptions>();
+        const subjects = { [`$KV.${bucket}.run.a`]: 1, [`$KV.${bucket}.run.b`]: 1 };
+        message.respond(JSON.stringify({ ...info, state: { ...info.state, subjects }, offset: request.offset, total: 3, limit: 2 }));
+      },
+    });
+    const request = nc.request.bind(nc);
+    const requests = spyOn(nc, "request").mockImplementation((subject, data, options) => {
+      if (subject.endsWith(`.STREAM.INFO.${stream}`) && data && data.length > 0) {
+        const payload = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data));
+        if (payload.subjects_filter) return request(`${api}.STREAM.INFO.${stream}`, data, options);
+      }
+      return request(subject, data, options);
+    });
+    try {
+      await expect(pump.reconcile()).rejects.toBeInstanceOf(SubjectIndexOverflowError);
+      const worker = await pump.process();
+      await waitFor(async () => (await pump.get({ key: "queued" }))?.status === "completed", 15_000);
+      expect(dispatched).toEqual(["item-0"]);
+      expect(events.find((event) => event.type === "handler_error" && event.detail?.phase === "startup_reconcile")).toMatchObject({
+        resource: "startup-overflow", kind: "pump",
+        detail: { code: "SubjectIndexOverflowError", bucket, total: 3, limit: 2 },
+      });
+      await worker.drain();
+    } finally { requests.mockRestore(); sub.unsubscribe(); await instance.drain({ timeoutMs: 2_000 }); }
+  }, 20_000);
+
   test("drains a finite source across pages and completes", async () => {
     const dispatched: string[] = [];
     const pump = sync.pump<Input, number, Item>({

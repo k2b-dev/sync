@@ -1251,7 +1251,8 @@ final for v6:
 8. **`submitMany` byte backpressure.** In addition to `publishConcurrency`,
    `maxPendingBytes` (default 8 MiB) bounds in-flight encoded publish bytes.
 9. **Pump additions.** `leaseMs` (default 60 s, min 2 s) tunes crash-takeover
-   latency, and `reconcile()` is public; `process()` reconciles on start.
+   latency, and `reconcile()` is public; `process()` reconciles on start. A subject-index overflow is emitted as
+   `handler_error` and the worker still starts; explicit `reconcile()` throws.
    Wake-up messages use stable ids `wake.<key>.<kvRevision>`; the KV run
    record (including the in-page `done` checkpoint list) is the single truth.
 10. **`objectStore.get(ref)` returns `null` for replaced objects** (digest or

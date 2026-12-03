@@ -4,7 +4,7 @@ import type { KV } from "@nats-io/kv";
 import { decodeJson, encodeJson } from "./codec.ts";
 import type { JsonValue } from "./codec.ts";
 import { runPullLoop } from "./consume.ts";
-import { PayloadTooLargeError, asError } from "./errors.ts";
+import { PayloadTooLargeError, SubjectIndexOverflowError, asError } from "./errors.ts";
 import { kvCasPut, kvSubjectKeys } from "./kv.ts";
 import { assertName, kvBucketName, resourceIdentity, subjectRoot, subjectToken, decodeSubjectToken } from "./naming.ts";
 import { ensureConsumer, ensureKv, ensureStream, toStorageType } from "./resources.ts";
@@ -669,7 +669,14 @@ export const createPump = <Input, Cursor, Item extends PumpItem>(
       max_ack_pending: maxActiveRuns,
       deliver_policy: DeliverPolicy.All,
     });
-    await reconcile();
+    try { await reconcile(); }
+    catch (error) {
+      if (!(error instanceof SubjectIndexOverflowError)) throw error;
+      runtime.events.emit({
+        type: "handler_error", resource: config.id, kind: "pump", error: error.message,
+        detail: { phase: "startup_reconcile", code: error.name, bucket: error.bucket, total: error.total, limit: error.limit },
+      });
+    }
 
     const wr = createWorkerRuntime(options, { onFinished: () => runtime.unregisterWorker(wr) });
     runtime.registerWorker(wr);

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { NatsConnection } from "@nats-io/nats-core";
 import { jetstreamManager } from "@nats-io/jetstream";
+import type { StreamInfoRequestOptions } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { purgeEphemeralDeletes } from "../../../scripts/purge-ephemeral-deletes.ts";
 import { createSync } from "../src/sync.ts";
@@ -8,7 +9,7 @@ import type { Sync } from "../src/sync.ts";
 import { SnapshotOverflowError } from "../src/errors.ts";
 import type { EphemeralEvent } from "../src/ephemeral.ts";
 import { subjectToken } from "../src/naming.ts";
-import { connectToCluster } from "./cluster.ts";
+import { connectToCluster, uniqueName } from "./cluster.ts";
 import { cleanupNamespaces, testNamespace, waitFor } from "./helpers.ts";
 
 type Presence = { user: string; status: string };
@@ -162,7 +163,7 @@ describe("hardening regressions", () => {
     await waitFor(() => Date.now() > old.time.getTime() + 1_000);
     await state.upsert({ key: "fresh", value: 3, ttlMs: 60_000 });
     await store.delete(rawKey("fresh"));
-    await expect(purgeEphemeralDeletes(nc, bucket, 1, true)).rejects.toThrow("nothing purged");
+    expect(await purgeEphemeralDeletes(nc, bucket, 1)).toMatchObject({ scanned: 1, complete: false, nextOffset: 1 });
     expect(await purgeEphemeralDeletes(nc, bucket, 4)).toMatchObject({ scanned: 4, candidates: 2, purged: 0, applied: false });
     const request = nc.request.bind(nc);
     const requests = spyOn(nc, "request").mockImplementation(async (...args) => {
@@ -182,6 +183,42 @@ describe("hardening regressions", () => {
     expect((await state.snapshot()).entries.map((entry) => [entry.key, entry.value]).toSorted()).toEqual([["raced", 7], ["revived", 2]]);
   }, 15_000);
 
+  test("legacy cleanup pages a large subject index and resumes within its visit bound", async () => {
+    const state = sync.ephemeral<number>({ id: "legacy-cleanup-pages", ttlMs: 60_000, replicas: 1 });
+    for (let index = 0; index < 5; index++) await state.upsert({ key: String(index), value: index });
+    const resource = (await sync.resources()).find((entry) => entry.id === "legacy-cleanup-pages")!;
+    const stream = resource.natsNames[0]!;
+    const bucket = stream.slice(3);
+    const jsm = await jetstreamManager(nc);
+    const info = await jsm.streams.info(stream, { subjects_filter: `$KV.${bucket}.>` });
+    const subjects = Object.keys(info.state.subjects!);
+    const api = uniqueName("CLEANUP_PAGES");
+    const offsets: number[] = [];
+    const sub = nc.subscribe(`${api}.STREAM.INFO.${stream}`, {
+      callback: (_error, message) => {
+        const request = message.json<StreamInfoRequestOptions>();
+        const offset = request.offset ?? 0;
+        offsets.push(offset);
+        const page = Object.fromEntries(subjects.slice(offset, offset + 2).map((subject) => [subject, 1]));
+        message.respond(JSON.stringify({ ...info, state: { ...info.state, subjects: page }, offset, total: 5, limit: 2 }));
+      },
+    });
+    const request = nc.request.bind(nc);
+    const requests = spyOn(nc, "request").mockImplementation((subject, data, options) => {
+      if (subject.endsWith(`.STREAM.INFO.${stream}`) && data && data.length > 0) {
+        const payload = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data));
+        if (payload.subjects_filter) return request(`${api}.STREAM.INFO.${stream}`, data, options);
+      }
+      return request(subject, data, options);
+    });
+    try {
+      expect(await purgeEphemeralDeletes(nc, bucket, 3, true)).toMatchObject({ scanned: 3, complete: false, nextOffset: 3, candidates: 0 });
+      expect(await purgeEphemeralDeletes(nc, bucket, 3, true, 3)).toMatchObject({ scanned: 2, complete: true, nextOffset: 0, candidates: 0 });
+      expect(offsets).toEqual([0, 2, 3]);
+    } finally { requests.mockRestore(); sub.unsubscribe(); }
+    expect((await state.snapshot()).entries).toHaveLength(5);
+  });
+
   test("delete markers resume as deletes then leave the subject index and snapshot read path", async () => {
     const state = sync.ephemeral<number>({ id: "delete-marker-ttl", ttlMs: 2_000, history: 3, replicas: 1 });
     // Past values outlive the DEL marker: deletion must discard their history
@@ -192,31 +229,35 @@ describe("hardening regressions", () => {
     for (let index = 0; index < 8; index++) await state.delete({ key: `gone/${index}` });
     const controller = new AbortController();
     const events: EphemeralEvent<number>[] = [];
+    const watching = (async () => {
+      for await (const event of state.watch({ after: before.revision, signal: controller.signal })) events.push(event);
+    })();
     try {
-      for await (const event of state.watch({ after: before.revision, signal: controller.signal })) {
-        events.push(event);
-        if (events.length === 8) { controller.abort(); break; }
-      }
-    } finally { controller.abort(); }
-    expect(events.map((event) => event.type)).toEqual(Array(8).fill("delete"));
-    const resource = (await sync.resources()).find((entry) => entry.id === "delete-marker-ttl")!;
-    const stream = resource.natsNames[0]!;
-    const jsm = await jetstreamManager(nc);
-    const marker = await jsm.streams.getMessage(stream, { seq: Number(before.revision) + 1 });
-    expect(marker.header.get("Nats-TTL")).toBe("2s");
-    expect(marker.header.get("Nats-Marker-Reason")).toBe("Remove");
-    // Wait for server expiry, not a local sleep that assumes timer delivery.
-    await waitFor(async () => (await jsm.streams.info(stream)).state.num_subjects === 1, 15_000);
-    const request = nc.request.bind(nc);
-    let valueReads = 0;
-    const requests = spyOn(nc, "request").mockImplementation((...args) => {
-      if (args[0].endsWith(`.STREAM.MSG.GET.${stream}`)) valueReads++;
-      return request(...args);
-    });
-    try {
-      expect((await state.snapshot()).entries.map((entry) => entry.key)).toEqual(["live"]);
-      expect(valueReads).toBe(1);
-    } finally { requests.mockRestore(); }
+      await waitFor(() => events.length >= 8);
+      expect(events.map((event) => event.type)).toEqual(Array(8).fill("delete"));
+      const resource = (await sync.resources()).find((entry) => entry.id === "delete-marker-ttl")!;
+      const stream = resource.natsNames[0]!;
+      const jsm = await jetstreamManager(nc);
+      const marker = await jsm.streams.getMessage(stream, { seq: Number(before.revision) + 1 });
+      expect(marker.header.get("Nats-TTL")).toBe("2s");
+      // Wait for server expiry, not a local sleep that assumes timer delivery.
+      await waitFor(async () => (await jsm.streams.info(stream)).state.num_subjects === 1, 15_000);
+      const request = nc.request.bind(nc);
+      let valueReads = 0;
+      const requests = spyOn(nc, "request").mockImplementation((...args) => {
+        if (args[0].endsWith(`.STREAM.MSG.GET.${stream}`)) valueReads++;
+        return request(...args);
+      });
+      try {
+        expect((await state.snapshot()).entries.map((entry) => entry.key)).toEqual(["live"]);
+        expect(valueReads).toBe(1);
+      } finally { requests.mockRestore(); }
+      // This later upsert fences watch delivery: every earlier expiry marker
+      // would have arrived before it, even if delivery was delayed.
+      await state.upsert({ key: "watch-barrier", value: 2, ttlMs: 60_000 });
+      await waitFor(() => events.some((event) => event.type === "upsert" && event.entry.key === "watch-barrier"));
+      expect(events.filter((event) => event.type === "expire")).toEqual([]);
+    } finally { controller.abort(); await watching; }
   }, 20_000);
 
   test("snapshots keep a live key during concurrent touches and upserts", async () => {

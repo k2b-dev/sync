@@ -247,10 +247,10 @@ const p = sync.pump<Input, Cursor, Item extends { key: string }>({
 });
 
 await p.start({ key, input, meta? });   // idempotent while active; restarts terminal runs
-await p.process({ concurrency?, signal? }); // reconciles lost wake-ups on start
+await p.process({ concurrency?, signal? }); // reconciles on start; overflow emits handler_error and still starts
 await p.get({ key });                   // PumpState | null: status queued|running|waiting|completed|failed|canceled
 await p.cancel({ key });                // boolean, stops at the next checkpoint
-await p.reconcile();                    // { requeued } — re-enqueue wake-ups from KV truth
+await p.reconcile();                    // { requeued }; throws SubjectIndexOverflowError beyond one subject page
 ```
 
 Cursor advances only after every page item is checkpointed; a crash repeats only items finished after their last confirmed checkpoint.
