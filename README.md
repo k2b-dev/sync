@@ -257,7 +257,7 @@ await reindex.process({ concurrency: 4 });
 const state = await reindex.get({ key: "mailbox:42" }); // queued | running | waiting | completed | failed | canceled
 ```
 
-Wake-ups are repairable: `process()` reconciles lost wake-ups from KV state on start, and `reconcile()` is callable explicitly.
+Wake-ups are repairable: `process()` reconciles lost wake-ups from KV state on start, and `reconcile()` is callable explicitly. If startup reconciliation exceeds one subject-index page, `process()` emits `handler_error` with `detail.phase = "startup_reconcile"` and `detail.code = "SubjectIndexOverflowError"`, then starts the worker to serve retained wake-ups. Explicit `reconcile()` still throws that error. Reduce the retained run index to restore recovery of lost wake-ups; other startup errors still reject.
 
 ## Scheduler
 
@@ -364,6 +364,32 @@ for await (const event of registry.watch({ after: snap.revision })) {
 ```
 
 A watch without `after` starts by replaying the current entries as upserts, then streams changes. If the watch revision fell out of history, one explicit `resync_required` event is emitted and the watch ends — take a fresh snapshot; Sync never silently skips ahead. TTLs round up to whole seconds (NATS minimum 1s); entries read back via snapshot/watch report `updatedAt` and omit `expiresAt` (a reader cannot know custom per-key TTLs).
+
+Snapshots enumerate stored subjects rather than a last-per-subject consumer's pending count. Within one server page, a concurrent `touch()` or PUT cannot hide a continuously live key. They fetch current values from the stream leader in chunks of 32, omit deleted/expired entries, and throw `SnapshotOverflowError` beyond `maxEntries`. If the filtered subject index exceeds NATS's `JSMaxSubjectDetails` (100,000 subjects in NATS 2.14), they throw `SubjectIndexOverflowError { bucket, total, limit }` before returning any keys. Offset pagination cannot provide this guarantee while subjects are added or removed. The index includes live keys and recent deletion/expiry markers; narrow the tenant or split the resource if it exceeds the server limit. A key prefix is applied after enumeration, so it does not reduce this index bound. Scheduler listing and pump reconciliation use the same one-page enumeration and error.
+
+Enumeration does not provide an atomic transaction across concurrent additions and removals. The returned revision is captured before enumeration so a subsequent watch can replay changes made during the snapshot.
+
+Explicit deletes publish a DEL marker with a per-message TTL covering the bucket's watch-resume window (`max(ttlMs, 1_000)`, rounded up to whole seconds). The delete discards earlier value revisions, so a value with a longer TTL cannot reappear after deletion. The marker replays as `delete` during the resume window, then leaves the subject index. It is also marked as a removal so NATS does not replace it with a second expiry marker. Snapshot read cost therefore follows live keys and recent churn, rather than all past deletes.
+
+### Upgrade: clean up legacy ephemeral delete markers once
+
+This upgrade requires a one-time cleanup of existing ephemeral buckets: older releases wrote DEL markers without a TTL, and the new expiry behavior does not change those stored revisions. Upgrade every writer first, then use the repository's maintenance command for each affected bucket. Obtain the exact bucket from `sync.resources()` (`KV_<bucket>` in `natsNames`); choose a subject bound for that bucket. Supply connection credentials through `NATS_CREDS` when needed. Preview first, then repeat with `--apply`:
+
+```sh
+export SYNC_NATS_SERVERS='<NATS connection URLs>'
+bun scripts/purge-ephemeral-deletes.ts --bucket <bucket> --max-subjects <bound>
+bun scripts/purge-ephemeral-deletes.ts --bucket <bucket> --max-subjects <bound> --apply
+```
+
+`--max-subjects` bounds subject visits per invocation, not the bucket's size. The command has its own offset pagination and supports buckets larger than `JSMaxSubjectDetails`. Its JSON result includes `complete` and `nextOffset`. A preview never changes data. For an apply pass, start at offset zero, then repeat the command with `--offset` set to the returned `nextOffset` until `complete` is true:
+
+```sh
+bun scripts/purge-ephemeral-deletes.ts --bucket <bucket> --max-subjects <bound> --offset <nextOffset> --apply
+```
+
+Purging subjects shifts offsets, so `nextOffset` can remain zero while work remains. The command adjusts for its own purges; concurrent additions/removals can still cause revisits or omissions. `complete` means the traversal reached the index's end, not that it was an atomic scan. After an apply traversal, verify with a fresh preview traversal from offset zero. If any eligible markers remain, repeat the bounded apply procedure. This is upgrade maintenance, never work in snapshots or startup.
+
+Each invocation verifies the bucket's Sync metadata and reads at most one server page of subject names into memory. Requests are sequential. Latest revisions are read from the leader; only TTL-less DEL markers older than the bucket's resume window are eligible. Fresh markers and live values stay. Purges stop at the inspected revision, preserving a concurrent PUT or fresh DEL. The result reports scanned subjects, candidates and purged revisions.
 
 ## Object store
 

@@ -1242,11 +1242,17 @@ final for v6:
    queues would break serial-per-partition semantics; `process()` covers them.
 7. **Ephemeral TTLs are second-resolution** (NATS per-message TTL minimum 1s;
    values round up). `touch()` republishes the last value with a fresh TTL.
-   Bounded snapshots throw `SnapshotOverflowError` beyond `maxEntries`.
+   Bounded snapshots throw `SnapshotOverflowError` beyond `maxEntries`. KV
+   enumeration supports one server subject page and throws
+   `SubjectIndexOverflowError` before returning a partial result. Explicit
+   deletes discard earlier revisions and retain a DEL marker only for the
+   watch-resume window; old TTL-less markers require one-time maintenance
+   (see the README).
 8. **`submitMany` byte backpressure.** In addition to `publishConcurrency`,
    `maxPendingBytes` (default 8 MiB) bounds in-flight encoded publish bytes.
 9. **Pump additions.** `leaseMs` (default 60 s, min 2 s) tunes crash-takeover
-   latency, and `reconcile()` is public; `process()` reconciles on start.
+   latency, and `reconcile()` is public; `process()` reconciles on start. A subject-index overflow is emitted as
+   `handler_error` and the worker still starts; explicit `reconcile()` throws.
    Wake-up messages use stable ids `wake.<key>.<kvRevision>`; the KV run
    record (including the in-page `done` checkpoint list) is the single truth.
 10. **`objectStore.get(ref)` returns `null` for replaced objects** (digest or
@@ -1293,8 +1299,8 @@ changes before the first release:
    with every other idempotency key. `delete()` drops the schedule's retained
    ticks so re-creation cannot resurrect processed history.
 9. **Ephemeral `touch()` is CAS-guarded** (a heartbeat can never revert a
-   concurrent upsert); read paths omit `expiresAt`; snapshots bound work
-   before fetching values.
+   concurrent upsert); read paths omit `expiresAt`; snapshots bound retained
+   entries and fetch values in bounded chunks.
 10. **Object store reads are honest.** Infrastructure errors propagate instead
     of reading as "object gone"; `get()` bodies carry an idle watchdog
     (default 30 s) so purged/replaced objects error instead of hanging;

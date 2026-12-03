@@ -4,8 +4,8 @@ import type { KV } from "@nats-io/kv";
 import { decodeJson, encodeJson } from "./codec.ts";
 import type { JsonValue } from "./codec.ts";
 import { runPullLoop } from "./consume.ts";
-import { PayloadTooLargeError, asError } from "./errors.ts";
-import { kvCasPut } from "./kv.ts";
+import { PayloadTooLargeError, SubjectIndexOverflowError, asError } from "./errors.ts";
+import { kvCasPut, kvSubjectKeys } from "./kv.ts";
 import { assertName, kvBucketName, resourceIdentity, subjectRoot, subjectToken, decodeSubjectToken } from "./naming.ts";
 import { ensureConsumer, ensureKv, ensureStream, toStorageType } from "./resources.ts";
 import type { ProvisionContext } from "./resources.ts";
@@ -359,14 +359,17 @@ export const createPump = <Input, Cursor, Item extends PumpItem>(
 
   const reconcile: Pump<Input, Cursor>["reconcile"] = async () => {
     runtime.assertActive();
-    const store = await getKv();
+    await getKv();
     let requeued = 0;
-    const keys = await store.keys("run.>");
-    for await (const rawKey of keys) {
+    const ctx = await runtime.context();
+    const reader = await ctx.kvm.open(bucket, { allow_direct: false });
+    for await (const rawKey of kvSubjectKeys(runtime.nc, ctx, bucket, "run.>")) {
       try {
         const key = decodeSubjectToken(rawKey.slice("run.".length));
-        const loaded = await load(key);
-        if (loaded === null || TERMINAL.includes(loaded.record.status)) continue;
+        const entry = await reader.get(rawKey);
+        if (entry === null || entry.operation !== "PUT") continue;
+        const record = decodeJson<PumpRecord<Input, Cursor, Item>>(entry.value);
+        if (TERMINAL.includes(record.status)) continue;
         await publishWake(key);
         requeued += 1;
       } catch {
@@ -666,7 +669,14 @@ export const createPump = <Input, Cursor, Item extends PumpItem>(
       max_ack_pending: maxActiveRuns,
       deliver_policy: DeliverPolicy.All,
     });
-    await reconcile();
+    try { await reconcile(); }
+    catch (error) {
+      if (!(error instanceof SubjectIndexOverflowError)) throw error;
+      runtime.events.emit({
+        type: "handler_error", resource: config.id, kind: "pump", error: error.message,
+        detail: { phase: "startup_reconcile", code: error.name, bucket: error.bucket, total: error.total, limit: error.limit },
+      });
+    }
 
     const wr = createWorkerRuntime(options, { onFinished: () => runtime.unregisterWorker(wr) });
     runtime.registerWorker(wr);

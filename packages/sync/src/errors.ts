@@ -124,6 +124,13 @@ export class SnapshotOverflowError extends SyncError {
   }
 }
 
+/** A KV subject index exceeds one server page; offsets cannot provide a stable enumeration. */
+export class SubjectIndexOverflowError extends SyncError {
+  constructor(readonly bucket: string, readonly total: number, readonly limit: number) {
+    super(`KV bucket ${bucket} has ${total} matching subjects, exceeding one server page (${limit}); narrow the tenant or split the resource`);
+  }
+}
+
 /** The API was called in a way its contract forbids (not a name/bounds problem). */
 export class SyncUsageError extends SyncError {}
 
