@@ -11,7 +11,7 @@ import { SnapshotOverflowError } from "../src/errors.ts";
 import type { EphemeralEvent } from "../src/ephemeral.ts";
 import { kvBucketName, resourceIdentity, subjectToken } from "../src/naming.ts";
 import { connectToCluster, uniqueName } from "./cluster.ts";
-import { cleanupNamespaces, testNamespace, waitFor } from "./helpers.ts";
+import { cleanupNamespaces, leaderNotReadyOnce, testNamespace, waitFor } from "./helpers.ts";
 
 type Presence = { user: string; status: string };
 
@@ -328,6 +328,19 @@ describe("hardening regressions", () => {
     expect(follower.answered()).toBe(0);
     const [entry] = (await state.snapshot()).entries;
     expect(Number(entry?.revision)).toBeGreaterThan(Number(written.revision));
+  });
+
+  test("touch and delete retry one leader read without a responder", async () => {
+    const state = sync.ephemeral<number>({ id: "leader-not-ready", ttlMs: 60_000 });
+    await state.upsert({ key: "live", value: 1 });
+    const stream = `KV_${kvBucketName(resourceIdentity(namespace, "ephemeral", "leader-not-ready"))}`;
+    for (const call of [() => state.touch({ key: "live" }), () => state.delete({ key: "live" })]) {
+      const leader = leaderNotReadyOnce(nc, stream);
+      try {
+        expect(await call()).toBe(true);
+      } finally { leader.restore(); }
+      expect(leader.injected()).toBe(1);
+    }
   });
 
   test("touch never reverts a concurrent upsert (CAS heartbeat)", async () => {

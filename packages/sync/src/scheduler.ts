@@ -7,7 +7,7 @@ import { decodeJson, encodeJson } from "./codec.ts";
 import type { JsonValue } from "./codec.ts";
 import { confirmedAck, emitRun, runPullLoop, settleSuccess } from "./consume.ts";
 import { ConflictError, NotFoundError, SyncUsageError, asError } from "./errors.ts";
-import { isCasConflict, kvPurge, kvReadAuthoritative, kvSubjectKeys } from "./kv.ts";
+import { isCasConflict, kvPurge, kvReadLeader, kvSubjectKeys } from "./kv.ts";
 import { assertName, consumerName, resourceIdentity, streamName, subjectRoot, subjectToken, decodeSubjectToken } from "./naming.ts";
 import { ensureConsumer, ensureKv, ensureStream, setConsumerPause, toStorageType } from "./resources.ts";
 import type { ProvisionContext } from "./resources.ts";
@@ -241,16 +241,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
 
   const readState = async (key: string) => {
     await getKv();
-    const ctx = await runtime.context();
-    for (let attempt = 0; ; attempt++) {
-      try { return await kvReadAuthoritative(ctx, bucket, key); }
-      catch (error) {
-        // A newly placed R3 bucket may not yet answer leader reads. One
-        // retry is bounded by the client's normal request timeout per read.
-        if (attempt > 0 || !/timeout|jetstream is not enabled|no responders/i.test(asError(error).message)) throw error;
-        await Bun.sleep(150);
-      }
-    }
+    return kvReadLeader(await runtime.context(), bucket, key);
   };
 
   const loadDef = async (id: string, authoritative = false): Promise<{ record: DefRecord; revision: number } | null> => {

@@ -108,6 +108,24 @@ export const kvReadAuthoritative = async (
 };
 
 /**
+ * kvReadAuthoritative with one retry: a newly placed R3 bucket may not answer
+ * leader reads yet. The retry is bounded by the client's request timeout.
+ */
+export const kvReadLeader = async (
+  ctx: ProvisionContext,
+  bucket: string,
+  key: string,
+): Promise<{ data: Uint8Array | null; revision: number }> => {
+  try {
+    return await kvReadAuthoritative(ctx, bucket, key);
+  } catch (error) {
+    if (!/timeout|jetstream is not enabled|no responders/i.test(asError(error).message)) throw error;
+    await Bun.sleep(150);
+    return kvReadAuthoritative(ctx, bucket, key);
+  }
+};
+
+/**
  * Enumerate stored KV subjects, including tombstones; callers read the latest
  * value and filter its operation. Replacing a revision keeps its subject in
  * the stream index, unlike LastPerSubject's transient pending counter (#26).
