@@ -1,6 +1,6 @@
 import type { KV } from "@nats-io/kv";
 import { decodeJson, encodeJson } from "./codec.ts";
-import { kvCasPut, kvDelete, kvPut, kvReadAuthoritative, kvSubjectKeys } from "./kv.ts";
+import { kvCasPut, kvDelete, kvPut, kvReadLeader, kvSubjectKeys } from "./kv.ts";
 import { CursorMismatchError, SnapshotOverflowError, asError } from "./errors.ts";
 import { assertName, assertSubjectLength, decodeSubjectToken, kvBucketName, resourceIdentity, subjectToken } from "./naming.ts";
 import { ensureKv, toStorageType } from "./resources.ts";
@@ -176,7 +176,7 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     // a heartbeat republishing the value it read. Read the leader: a lagging
     // follower can report a live key missing or serve an older revision (#25).
     for (let attempt = 0; attempt < 5; attempt++) {
-      const entry = await kvReadAuthoritative(ctx, bucket, rawKey);
+      const entry = await kvReadLeader(ctx, bucket, rawKey);
       if (entry.data === null) return false;
       const seq = await kvCasPut(ctx, bucket, rawKey, encodeValue(decodeJson<T>(entry.data)), entry.revision, {
         ttl: `${ttlSeconds(input.ttlMs)}s`,
@@ -184,7 +184,7 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
       if (seq !== null) return true;
       // Lost the race — whoever won wrote after our leader read and also
       // refreshed the key's TTL, so the touch goal is already achieved.
-      if ((await kvReadAuthoritative(ctx, bucket, rawKey)).data !== null) return true;
+      if ((await kvReadLeader(ctx, bucket, rawKey)).data !== null) return true;
     }
     return false;
   };
@@ -197,7 +197,7 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     const rawKey = kvKey(tenantId, input.key);
     const ctx = await runtime.context();
     // Read the leader: a lagging follower can report a live key missing (#25).
-    if ((await kvReadAuthoritative(ctx, bucket, rawKey)).data === null) return false;
+    if ((await kvReadLeader(ctx, bucket, rawKey)).data === null) return false;
     await kvDelete(ctx, bucket, rawKey, `${Math.ceil(markerTTL / 1_000)}s`);
     return true;
   };

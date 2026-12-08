@@ -7,7 +7,7 @@ import type { Sync } from "../src/sync.ts";
 import type { SyncEvent } from "../src/events.ts";
 import { SubjectIndexOverflowError } from "../src/errors.ts";
 import { connectToCluster, uniqueName } from "./cluster.ts";
-import { cleanupNamespaces, followerNotFound, testNamespace, waitFor } from "./helpers.ts";
+import { cleanupNamespaces, followerNotFound, leaderNotReadyOnce, testNamespace, waitFor } from "./helpers.ts";
 import { kvBucketName, resourceIdentity } from "../src/naming.ts";
 
 type Input = { total: number };
@@ -452,4 +452,14 @@ describe("lagging follower reads", () => {
       }, 15_000);
     } finally { await worker.drain(); }
   }, 45_000);
+
+  test("one leader read without a responder is retried", async () => {
+    const pump = sync.pump<Input, number, Item>({ id: "leader-not-ready", pull: pagedPull(1), dispatch: async () => {} });
+    await pump.start({ key: "run", input: { total: 1 } });
+    const leader = leaderNotReadyOnce(nc, `KV_${kvBucketName(resourceIdentity(namespace, "pump", "leader-not-ready"))}`);
+    try {
+      expect((await pump.get({ key: "run" }))?.status).toBe("queued");
+    } finally { leader.restore(); }
+    expect(leader.injected()).toBe(1);
+  });
 });

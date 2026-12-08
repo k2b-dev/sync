@@ -55,3 +55,19 @@ export const followerNotFound = (nc: NatsConnection, kvStream: string) => {
   };
   return { answered: () => answered, restore: () => { nc.request = request; } };
 };
+
+/**
+ * A freshly placed bucket whose leader does not answer yet: the first leader
+ * read (STREAM.MSG.GET) on the KV stream finds no responder.
+ */
+export const leaderNotReadyOnce = (nc: NatsConnection, kvStream: string) => {
+  const subject = `$JS.API.STREAM.MSG.GET.${kvStream}`;
+  const request = nc.request.bind(nc);
+  let injected = 0;
+  nc.request = (target, payload, options) => {
+    if (target !== subject || injected > 0) return request(target, payload, options);
+    injected += 1;
+    return request(target.replace("$JS.API.", "$JS.MISSING."), payload, options);
+  };
+  return { injected: () => injected, restore: () => { nc.request = request; } };
+};
