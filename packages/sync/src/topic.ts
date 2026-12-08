@@ -1,9 +1,9 @@
 import { AckPolicy, DeliverPolicy, DiscardPolicy, JetStreamApiError, RetentionPolicy } from "@nats-io/jetstream";
-import type { Consumer, JsMsg } from "@nats-io/jetstream";
-import { headers as natsHeaders } from "@nats-io/nats-core";
+import type { Consumer, ConsumerMessages, JsMsg } from "@nats-io/jetstream";
+import { NoRespondersError, headers as natsHeaders } from "@nats-io/nats-core";
 import { decodeEnvelope, encodeEnvelope, extNumber, extString } from "./codec.ts";
 import type { Envelope, JsonValue } from "./codec.ts";
-import { confirmedAck, emitRun, readStreamOrdered, runPullLoop, settleSuccess } from "./consume.ts";
+import { confirmedAck, emitRun, isNoResponders, readStreamOrdered, runPullLoop, settleSuccess } from "./consume.ts";
 import { ConflictError, CursorMismatchError, NotFoundError, RetentionGapError, StoreFullError, SyncUsageError, asError } from "./errors.ts";
 import { assertName, resourceIdentity, streamName, dlqStreamName, consumerName, subjectRoot, subjectToken, assertSubjectLength } from "./naming.ts";
 import type { ResourceIdentity } from "./naming.ts";
@@ -590,12 +590,60 @@ export const createTopic = <T>(
       if (target < startSeq) return;
     }
 
-    const consumer = await ctx.js.consumers.get(stream, {
-      filter_subjects: [subject],
-      deliver_policy: startSeq <= 1 ? DeliverPolicy.All : DeliverPolicy.StartSequence,
-      ...(startSeq > 1 ? { opt_start_seq: startSeq } : {}),
-    });
-    const messages = await consumer.consume({ max_messages: 256 });
+    // After a pull 503 (a new consumer's pull subject not routed yet, or a
+    // leader change) consume() only re-pulls after two missed heartbeats,
+    // 30 s by default (#32). Reopen at once from the next undelivered
+    // sequence instead, and retry a 503 while creating that consumer the
+    // same way, backing off from 25 ms to 250 ms. Give up when no message or
+    // idle check succeeded for one NATS API timeout.
+    let resumeSeq = startSeq;
+    let noResponders: Error | undefined;
+    let retryUntil: number | undefined;
+    let delayMs = 25;
+    const backoff = async (cause: Error): Promise<void> => {
+      const now = performance.now();
+      retryUntil ??= now + (ctx.jsm.getOptions().timeout ?? 5_000);
+      if (now + delayMs >= retryUntil) throw new Error(`topic ${config.id}: no responders for its read consumer`, { cause });
+      await Bun.sleep(delayMs);
+      delayMs = Math.min(delayMs * 2, 250);
+    };
+    // Resolves null when the signal aborts before the consumer runs.
+    const open = async (): Promise<{ consumer: Consumer; messages: ConsumerMessages } | null> => {
+      for (;;) {
+        if (options.signal?.aborted) return null;
+        let consumer: Consumer | undefined;
+        try {
+          consumer = await ctx.js.consumers.get(stream, {
+            filter_subjects: [subject],
+            deliver_policy: resumeSeq <= 1 ? DeliverPolicy.All : DeliverPolicy.StartSequence,
+            ...(resumeSeq > 1 ? { opt_start_seq: resumeSeq } : {}),
+          });
+          const opened = await consumer.consume({ max_messages: 256 });
+          // The abort listener only reaches the consumer that ran when it fired.
+          if (options.signal?.aborted) {
+            opened.stop();
+            void consumer.delete().catch(() => {});
+            return null;
+          }
+          void (async () => {
+            for await (const status of opened.status()) {
+              if (status.type !== "no_responders") continue;
+              noResponders = new NoRespondersError(`$JS.API.CONSUMER.MSG.NEXT.${stream}`);
+              opened.stop();
+              return;
+            }
+          })().catch(() => {});
+          return { consumer, messages: opened };
+        } catch (error) {
+          if (!isNoResponders(error)) throw error;
+          void consumer?.delete().catch(() => {});
+          await backoff(asError(error));
+        }
+      }
+    };
+    const first = await open();
+    if (first === null) return;
+    let { consumer, messages } = first;
     const onAbort = (): void => messages.stop();
     options.signal?.addEventListener("abort", onAbort, { once: true });
     if (options.signal?.aborted) onAbort();
@@ -608,12 +656,14 @@ export const createTopic = <T>(
       if (proven !== null && first > proven + 1) throw gapError(identity, proven + 1, first);
       proven = Math.max(proven ?? 0, through);
     };
-    const next = withIdleTimeout(messages[Symbol.asyncIterator]());
+    let next = withIdleTimeout(messages[Symbol.asyncIterator]());
     try {
       while (true) {
         const winner = await next(5_000);
         if (winner === "idle") {
           if (options.signal?.aborted) return;
+          retryUntil = undefined;
+          delayMs = 25;
           // Read the head BEFORE the consumer's pending count: every event at
           // or below that head was stored before the count was taken.
           const current = (await ctx.jsm.streams.info(stream)).state;
@@ -624,7 +674,19 @@ export const createTopic = <T>(
           if (proven !== null && current.first_seq > proven + 1) throw gapError(identity, proven + 1, current.first_seq);
           continue;
         }
-        if (winner.done === true) return;
+        if (winner.done === true) {
+          if (noResponders === undefined || options.signal?.aborted) return;
+          await backoff(noResponders);
+          noResponders = undefined;
+          // Fire-and-forget: the old consumer is stopped, and an ordered
+          // consumer the delete misses expires after its inactivity threshold.
+          void consumer.delete().catch(() => {});
+          const reopened = await open();
+          if (reopened === null) return;
+          ({ consumer, messages } = reopened);
+          next = withIdleTimeout(messages[Symbol.asyncIterator]());
+          continue;
+        }
         // Drain what is already buffered so one window check covers the batch.
         const batch: JsMsg[] = [winner.value];
         while (batch.length < 256 && messages.getPending() > 0) {
@@ -632,6 +694,9 @@ export const createTopic = <T>(
           if (buffered === "idle" || buffered.done === true) break;
           batch.push(buffered.value);
         }
+        resumeSeq = batch[batch.length - 1]!.seq + 1;
+        retryUntil = undefined;
+        delayMs = 25;
         const inRange = batch.filter((msg) => msg.seq <= target);
         if (inRange.length > 0) {
           const last = inRange[inRange.length - 1]!.seq;
