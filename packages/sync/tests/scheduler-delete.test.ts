@@ -2,6 +2,8 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { headers } from "@nats-io/nats-core";
 import type { Payload } from "@nats-io/nats-core";
 import { JetStreamApiError, jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { Kvm } from "@nats-io/kv";
+import { purgeEphemeralDeletes } from "../../../scripts/purge-ephemeral-deletes.ts";
 import { createSync } from "../src/sync.ts";
 import * as consumption from "../src/consume.ts";
 import type { SyncEvent } from "../src/events.ts";
@@ -987,42 +989,27 @@ describe("idempotent scheduler deletion across replicas", () => {
 });
 
 describe("deleted schedule markers", () => {
-  // Permanent PURGE subjects filled the definition index until list() hit
-  // SubjectIndexOverflowError with no live schedules left (#28).
-  test("deletion markers leave the index after the API timeout; a recreated schedule survives", async () => {
+  const withMarkers = async (run: (f: {
+    nc: Awaited<ReturnType<typeof connectToCluster>>;
+    scheduler: ReturnType<ReturnType<typeof createSync>["scheduler"]>;
+    bucket: string;
+    indexed: () => Promise<string[]>;
+    token: (kind: "def" | "run", id: string) => string;
+  }) => Promise<void>) => {
     const namespace = testNamespace();
     const nc = await connectToCluster({ name: "scheduler-purge-ttl" });
     const sync = createSync({ connection: nc, namespace, application: "tests" });
     try {
       const scheduler = sync.scheduler({ id: "markers" });
-      const definition = (id: string) => ({ id, cron: "0 0 1 1 *", process: async () => {} });
-      await scheduler.create(definition("gone"));
-      await scheduler.create(definition("kept"));
-      const worker = await scheduler.process();
-      for (const id of ["gone", "kept"]) {
-        const { runId } = await scheduler.runNow({ id, requestId: "r1" });
-        expect((await scheduler.awaitRun({ id, runId, timeoutMs: 10_000 })).completed).toBe(true);
-      }
-      await worker.drain();
-
-      expect(await scheduler.delete({ id: "gone" })).toBe(true);
-      expect(await scheduler.delete({ id: "kept" })).toBe(true);
-      expect(await scheduler.create(definition("kept"))).toEqual({ created: true, updated: false });
-
+      await scheduler.ready();
       const jsm = await jetstreamManager(nc);
       const bucket = `S6_SK_${resourceIdentity(namespace, "scheduler", "markers").hash}`;
       const indexed = async (): Promise<string[]> => {
         const info = await jsm.streams.info(`KV_${bucket}`, { subjects_filter: `$KV.${bucket}.>` });
         return Object.keys(info.state.subjects ?? {}).map((subject) => subject.slice(`$KV.${bucket}.`.length)).toSorted();
       };
-      const gone = [`def.${subjectToken("gone", "schedule id")}`, `run.${subjectToken("gone", "schedule id")}`];
-      // Markers exist right after deletion, then expire after the client API timeout.
-      expect(await indexed()).toEqual(expect.arrayContaining(gone));
-      await waitFor(async () => (await indexed()).every((subject) => !gone.includes(subject)), 15_000);
-      expect(await indexed()).toEqual([`def.${subjectToken("kept", "schedule id")}`]);
-      expect((await scheduler.list()).map((info) => info.id)).toEqual(["kept"]);
-      expect(await scheduler.get({ id: "kept" })).not.toBeNull();
-      expect(await scheduler.get({ id: "gone" })).toBeNull();
+      const token = (kind: "def" | "run", id: string) => `${kind}.${subjectToken(id, "schedule id")}`;
+      await run({ nc, scheduler, bucket, indexed, token });
     } finally {
       try { await sync.drain({ timeoutMs: 2_000 }); }
       finally {
@@ -1030,5 +1017,63 @@ describe("deleted schedule markers", () => {
         finally { await nc.close(); }
       }
     }
-  }, 30_000);
+  };
+  const definition = (id: string) => ({ id, cron: "0 0 1 1 *", process: async () => {} });
+  // Older releases purged without Nats-TTL.
+  const writeLegacyMarkers = async (nc: Awaited<ReturnType<typeof connectToCluster>>, bucket: string, keys: string[]) => {
+    const store = await new Kvm(nc).open(bucket);
+    for (const key of keys) await store.purge(key);
+    const jsm = await jetstreamManager(nc);
+    for (const key of keys) {
+      const marker = await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.${key}` });
+      expect(marker.header.get("KV-Operation")).toBe("PURGE");
+      expect(marker.header.get("Nats-TTL")).toBe("");
+    }
+  };
+
+  // Permanent PURGE subjects filled the definition index until list() hit
+  // SubjectIndexOverflowError with no live schedules left (#28).
+  test("deletion markers leave the index after the API timeout; a recreated schedule survives", () => withMarkers(async ({ scheduler, indexed, token }) => {
+    await scheduler.create(definition("gone"));
+    await scheduler.create(definition("kept"));
+    const worker = await scheduler.process();
+    for (const id of ["gone", "kept"]) {
+      const { runId } = await scheduler.runNow({ id, requestId: "r1" });
+      expect((await scheduler.awaitRun({ id, runId, timeoutMs: 10_000 })).completed).toBe(true);
+    }
+    await worker.drain();
+
+    const gone = [token("def", "gone"), token("run", "gone")];
+    expect(await scheduler.delete({ id: "gone" })).toBe(true);
+    // The markers exist right after deletion, then expire after the API timeout.
+    expect(await indexed()).toEqual(expect.arrayContaining(gone));
+    expect(await scheduler.delete({ id: "kept" })).toBe(true);
+    expect(await scheduler.create(definition("kept"))).toEqual({ created: true, updated: false });
+
+    await waitFor(async () => (await indexed()).every((subject) => !gone.includes(subject)), 15_000);
+    await waitFor(async () => (await indexed()).length === 1, 15_000);
+    expect(await indexed()).toEqual([token("def", "kept")]);
+    expect((await scheduler.list()).map((info) => info.id)).toEqual(["kept"]);
+    expect(await scheduler.get({ id: "kept" })).not.toBeNull();
+    expect(await scheduler.get({ id: "gone" })).toBeNull();
+  }), 40_000);
+
+  test("repeating delete replaces a legacy TTL-less marker with an expiring one", () => withMarkers(async ({ nc, scheduler, bucket, indexed, token }) => {
+    const legacy = [token("def", "legacy"), token("run", "legacy")];
+    await writeLegacyMarkers(nc, bucket, legacy);
+    expect(await scheduler.delete({ id: "legacy" })).toBe(false);
+    await waitFor(async () => (await indexed()).length === 0, 15_000);
+    expect(await scheduler.list()).toEqual([]);
+  }), 40_000);
+
+  test("the legacy cleanup command removes TTL-less scheduler markers and keeps live definitions", () => withMarkers(async ({ nc, scheduler, bucket, indexed, token }) => {
+    await scheduler.create(definition("live"));
+    await writeLegacyMarkers(nc, bucket, [token("def", "old"), token("run", "old")]);
+    // Only markers older than the bucket's marker TTL (1 s) are eligible.
+    await Bun.sleep(1_100);
+    expect(await purgeEphemeralDeletes(nc, bucket, 10)).toMatchObject({ candidates: 2, purged: 0, applied: false, complete: true });
+    expect(await purgeEphemeralDeletes(nc, bucket, 10, true)).toMatchObject({ candidates: 2, purged: 2, complete: true });
+    expect(await indexed()).toEqual([token("def", "live")]);
+    expect((await scheduler.list()).map((info) => info.id)).toEqual(["live"]);
+  }), 40_000);
 });

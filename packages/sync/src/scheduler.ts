@@ -472,9 +472,10 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     await declaration.ready();
     const ctx = await runtime.context();
     await getKv();
-    // Deleted state reads as absent with or without a marker. The marker only
-    // has to outlive concurrent CAS retries, which stop at the API timeout;
-    // a permanent one would fill the definition index (#28).
+    // Deleted state reads as absent with or without a marker, so correctness
+    // does not depend on this TTL. It only bounds how long a marker takes part
+    // in a concurrent create()'s CAS race; a permanent marker would fill the
+    // definition index list() reads (#28).
     const markerTtl = `${Math.max(1, Math.ceil((ctx.jsm.getOptions().timeout ?? 5_000) / 1_000))}s`;
     // Bound every purge before reading the definition: a create that starts
     // after an absent-definition read owns newer messages and must survive.
@@ -504,6 +505,15 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
           await Bun.sleep(25);
         }
       }
+    } else {
+      // A deleted definition can still leave a marker, also a TTL-less one
+      // from an older release. Replace it, CAS on its revision, with an
+      // expiring marker so repeating delete() shrinks the index too.
+      const marker = await readState(defKey(input.id));
+      if (marker.data === null && marker.revision > 0) {
+        try { await kvPurge(ctx, bucket, defKey(input.id), marker.revision, markerTtl); }
+        catch (error) { if (!isCasConflict(error)) throw error; }
+      }
     }
     if (registry.get(input.id) === registered) registry.delete(input.id);
     // Remove the old clock first; otherwise a final tick could land after
@@ -521,7 +531,8 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
         await ctx.jsm.streams.purge(stream, { filter, seq: workCutoff + 1 });
       }
     }
-    if (run.data !== null) {
+    // Also replaces a run-state marker (revision > 0) with an expiring one.
+    if (run.revision > 0) {
       try { await kvPurge(ctx, bucket, runKey(input.id), run.revision, markerTtl); }
       catch (error) { if (!isCasConflict(error)) throw error; }
     }
