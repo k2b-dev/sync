@@ -3,7 +3,7 @@ import type { Consumer, JsMsg } from "@nats-io/jetstream";
 import { headers as natsHeaders } from "@nats-io/nats-core";
 import { decodeEnvelope, encodeEnvelope, extNumber, extString } from "./codec.ts";
 import type { Envelope, JsonValue } from "./codec.ts";
-import { confirmedAck, emitRun, runPullLoop, settleSuccess } from "./consume.ts";
+import { confirmedAck, emitRun, readStreamOrdered, runPullLoop, settleSuccess } from "./consume.ts";
 import { ConflictError, CursorMismatchError, NotFoundError, RetentionGapError, StoreFullError, SyncUsageError, asError } from "./errors.ts";
 import { assertName, resourceIdentity, streamName, dlqStreamName, consumerName, subjectRoot, subjectToken, assertSubjectLength } from "./naming.ts";
 import type { ResourceIdentity } from "./naming.ts";
@@ -999,17 +999,12 @@ export const createTopic = <T>(
       const ctx = await runtime.context();
       const state = (await ctx.jsm.streams.info(dlqStream)).state;
       if (state.messages === 0 || start > state.last_seq) return [];
-      const consumer = await ctx.js.consumers.get(dlqStream, {
-        deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: start,
-      });
-      try {
-        const batch = await consumer.fetch({ max_messages: limit, expires: 1_000 });
-        const entries: TopicDeadLetter<T>[] = [];
-        for await (const msg of batch) {
-          entries.push(toDeadLetter(msg.seq, decodeEnvelope(msg.data)));
-        }
-        return entries;
-      } finally { await consumer.delete().catch(() => {}); }
+      const entries: TopicDeadLetter<T>[] = [];
+      for await (const msg of readStreamOrdered(ctx, dlqStream, start, { max_messages: limit, expires: 1_000 })) {
+        entries.push(toDeadLetter(msg.seq, decodeEnvelope(msg.data)));
+        if (entries.length >= limit) break;
+      }
+      return entries;
     },
     get: async ({ messageId }) => {
       const sequence = deadLetterSequence(messageId);
