@@ -1,6 +1,6 @@
 # Migrating @k2b/sync v6 → v7
 
-v7 changes the default size of queues and jobs and adds two opt-in controls for them. Four changes need attention when upgrading from 6.x to the current v7 API: the smaller default byte limit, the stricter `terminalRetentionMs`, optional scheduler `nextRunAt` in 7.3, and the leader-read permission for ephemeral snapshots in 7.3. Everything else is additive.
+v7 changes the default size of queues and jobs and adds two opt-in controls for them. Five changes need attention when upgrading from 6.x to the current v7 API: the smaller default byte limit, the stricter `terminalRetentionMs`, optional scheduler `nextRunAt` in 7.3, the leader-read permission for ephemeral snapshots in 7.3, and the same permission for pump calls outside workers in 7.4. Everything else is additive.
 
 ## Scheduler inspection in 7.3
 
@@ -11,6 +11,10 @@ Weekday `7` means Sunday and is normalized for NATS. An older failed create may 
 ## Ephemeral snapshot permissions in 7.3
 
 Since 7.3.0, `ephemeral.snapshot()` reads values from the stream leader instead of a possibly lagging replica. Subject-restricted NATS accounts need `$JS.API.STREAM.MSG.GET.KV_<bucket>` (next to the existing `$JS.API.STREAM.INFO.KV_<bucket>`) as publish permissions, with inbox replies, for every ephemeral bucket they snapshot. Without that grant, snapshots fail. Unrestricted accounts need no change.
+
+## Pump run-state permissions in 7.4
+
+Since 7.4.0, pump `start()`, `get()`, `cancel()` and workers read run state from the stream leader instead of a possibly lagging replica. Workers already needed `$JS.API.STREAM.MSG.GET.KV_<bucket>` for startup reconciliation; subject-restricted accounts that only start, inspect or cancel runs now need it too (next to the existing `$JS.API.STREAM.INFO.KV_<bucket>`), as publish permissions with inbox replies. Without that grant, these calls fail. Unrestricted accounts need no change.
 
 ## Smaller default stores
 

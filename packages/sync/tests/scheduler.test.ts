@@ -8,7 +8,7 @@ import { SyncUsageError } from "../src/errors.ts";
 import { Kvm } from "@nats-io/kv";
 import { resourceIdentity, streamName, subjectRoot, subjectToken } from "../src/naming.ts";
 import { connectToCluster, uniqueName } from "./cluster.ts";
-import { cleanupNamespaces, testNamespace, waitFor } from "./helpers.ts";
+import { cleanupNamespaces, followerNotFound, testNamespace, waitFor } from "./helpers.ts";
 
 let nc: NatsConnection;
 let sync: Sync;
@@ -492,4 +492,22 @@ describe("run introspection", () => {
     expect(missing.completed).toBe(false);
     await worker.drain();
   }, 60_000);
+});
+
+describe("lagging follower reads", () => {
+  test("runNow() right after create() finds the schedule", async () => {
+    const id = "follower-run-now";
+    const scheduler = sync.scheduler({ id });
+    await scheduler.create({ id: "task", cron: "0 3 * * 0", timezone: "UTC", process: async () => {} });
+    const lagging = followerNotFound(nc, `KV_S6_SK_${resourceIdentity(namespace, "scheduler", id).hash}`);
+    let receipt: { runId: string };
+    try {
+      receipt = await scheduler.runNow({ id: "task", requestId: "first" });
+    } finally { lagging.restore(); }
+    expect(lagging.answered()).toBeGreaterThan(0);
+    const worker = await scheduler.process();
+    try {
+      expect(await scheduler.awaitRun({ id: "task", runId: receipt.runId, timeoutMs: 10_000 })).toEqual({ completed: true });
+    } finally { await worker.drain(); }
+  }, 20_000);
 });

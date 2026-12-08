@@ -546,7 +546,8 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     runtime.assertActive();
     assertName(input.requestId, "requestId");
     await declaration.ready();
-    const existing = await loadDef(input.id);
+    // Confirm a missing direct read with the leader before rejecting.
+    const existing = (await loadDef(input.id)) ?? (await loadDef(input.id, true));
     if (existing === null) throw new NotFoundError(`schedule ${input.id} does not exist`);
     const ctx = await runtime.context();
     const runId = `${input.id}:manual:${input.requestId}`;

@@ -1,4 +1,5 @@
 import { jetstreamManager } from "@nats-io/jetstream";
+import { headers } from "@nats-io/nats-core";
 import type { NatsConnection } from "@nats-io/nats-core";
 import { uniqueName } from "./cluster.ts";
 
@@ -34,4 +35,23 @@ export const waitFor = async (predicate: () => boolean | Promise<boolean>, timeo
     if (Date.now() > deadline) throw new Error("waitFor timed out");
     await Bun.sleep(25);
   }
+};
+
+/**
+ * A lagging follower: every KV direct read on the bucket's stream answers
+ * 404 "Message Not Found" while the leader still holds the value.
+ */
+export const followerNotFound = (nc: NatsConnection, kvStream: string) => {
+  const prefix = `$JS.API.DIRECT.GET.${kvStream}.`;
+  const request = nc.request.bind(nc);
+  let answered = 0;
+  nc.request = async (subject, payload, options) => {
+    const response = await request(subject, payload, options);
+    if (!subject.startsWith(prefix)) return response;
+    answered += 1;
+    return new Proxy(response, {
+      get: (message, property, receiver) => property === "headers" ? headers(404, "Message Not Found") : Reflect.get(message, property, receiver),
+    });
+  };
+  return { answered: () => answered, restore: () => { nc.request = request; } };
 };

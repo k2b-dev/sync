@@ -262,6 +262,8 @@ const state = await reindex.get({ key: "mailbox:42" }); // queued | running | wa
 
 Wake-ups are repairable: `process()` reconciles lost wake-ups from KV state on start, and `reconcile()` is callable explicitly. If startup reconciliation exceeds one subject-index page, `process()` emits `handler_error` with `detail.phase = "startup_reconcile"` and `detail.code = "SubjectIndexOverflowError"`, then starts the worker to serve retained wake-ups. Explicit `reconcile()` still throws that error. Reduce the retained run index to restore recovery of lost wake-ups; other startup errors still reject.
 
+`start()`, `get()`, `cancel()` and the worker read run state from the stream leader (`STREAM.MSG.GET`), never through direct reads, so a lagging replica cannot make a worker drop a started run, `cancel()` miss a running one, or `start()` skip a restart. Restricted NATS accounts need `$JS.API.STREAM.INFO.KV_<bucket>` and `$JS.API.STREAM.MSG.GET.KV_<bucket>` publish permissions, with inbox replies, for the pump's KV bucket (exact name in `sync.resources()` `natsNames`), also when they only start, inspect or cancel runs.
+
 ## Scheduler
 
 NATS 2.14 message schedules are the clock: the broker produces durable ticks **even while every application process is offline**.
@@ -305,7 +307,7 @@ A failed create from an older version may have stored Sunday-seven text without 
 
 Deletion does not interrupt a running handler, which can finish and write run history after cleanup. A recreated definition can start while a handler from its previous definition is still running. Drain workers on all replicas before deletion if recreation needs an empty history. Concurrent deletion and consumer recovery can redeliver work or reset a consumer's pause; handlers must remain idempotent, and pause should be reapplied after lifecycle changes. A conflicting create or delete can reject with `ConflictError`; retry creation only if the schedule is still wanted, or retry deletion if removal is still intended. Deletion does not reset the 120 s `requestId` duplicate window; use a new request ID for a new run after recreation.
 
-A failed or timed-out `create()` can leave a broker clock; retry creation only if still wanted, or call `delete()` to remove it. Restricted NATS accounts need the `STREAM.MSG.GET` and `STREAM.MSG.DELETE` APIs as well as the existing scheduler permissions.
+A failed or timed-out `create()` can leave a broker clock; retry creation only if still wanted, or call `delete()` to remove it. Restricted NATS accounts need the `STREAM.MSG.GET` and `STREAM.MSG.DELETE` APIs as well as the existing scheduler permissions. `runNow()` confirms a definition that a direct read reports missing with the leader before it rejects with `NotFoundError`.
 
 A process that crashes between consumer creation and verification can leave an orphan consumer until recovery or another `delete()`. A `runNow()` racing deletion can be durably accepted and then removed without executing, or outlive deletion and execute after recreation; coordinate these operations when every accepted run must execute. Provisioning and verification failures hold a local concurrency slot until that attempt finishes, including its retry backoff.
 
