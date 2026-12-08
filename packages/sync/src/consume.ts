@@ -1,7 +1,65 @@
+import { DeliverPolicy, JetStreamError } from "@nats-io/jetstream";
 import type { Consumer, JsMsg } from "@nats-io/jetstream";
 import type { EventHub } from "./events.ts";
 import { StaleDeliveryError, asError } from "./errors.ts";
+import type { ProvisionContext } from "./resources.ts";
 import type { WorkerRuntime } from "./worker.ts";
+
+// ==========================
+// Transient pull failures
+// ==========================
+
+/**
+ * A 503 "no responders" pull status. NATS sends it while a new consumer's
+ * pull subject is not routed yet or its leader moves. consume() recovers from
+ * it, but fetch() ends with it as an error (#20).
+ */
+export const isNoResponders = (error: unknown): boolean =>
+  error instanceof JetStreamError && "code" in error && error.code === 503;
+
+/**
+ * Read a stream from startSeq through short-lived ordered consumers until
+ * the last pending message or an empty fetch. After a 503, continue after the
+ * last yielded message in a new consumer; fail only when no message arrived
+ * for one NATS API timeout. Breaking out of the loop deletes the consumer.
+ */
+export async function* readStreamOrdered(
+  ctx: Pick<ProvisionContext, "js" | "jsm">,
+  stream: string,
+  startSeq: number,
+  fetch: { max_messages: number; expires: number },
+): AsyncGenerator<JsMsg> {
+  let next = startSeq;
+  let retryUntil: number | undefined;
+  for (;;) {
+    const consumer = await ctx.js.consumers.get(stream, { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: next });
+    try {
+      for (;;) {
+        const batch = await consumer.fetch(fetch);
+        let delivered = 0;
+        try {
+          for await (const msg of batch) {
+            delivered += 1;
+            next = msg.seq + 1;
+            retryUntil = undefined;
+            yield msg;
+            if (msg.info.pending === 0) return;
+          }
+        } finally { batch.stop(); }
+        // Also covers entries deleted after the caller read stream state.
+        if (delivered === 0) return;
+      }
+    } catch (error) {
+      if (!isNoResponders(error)) throw error;
+      const now = performance.now();
+      retryUntil ??= now + (ctx.jsm.getOptions().timeout ?? 5_000);
+      if (now >= retryUntil) throw error;
+    } finally {
+      await consumer.delete().catch(() => {});
+    }
+    await Bun.sleep(25);
+  }
+}
 
 // ==========================
 // Shared pull loop

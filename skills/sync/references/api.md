@@ -78,7 +78,7 @@ const worker = await q.process({ concurrency?, signal? }, async (message) => {
 });
 
 const reader = await q.reader();            // unpartitioned queues only
-const delivery = await reader.receive({ waitMs? }); // null on timeout; min wait 1s
+const delivery = await reader.receive({ waitMs? }); // null on timeout; min wait 1s; retries a transient 503 pull within waitMs
 await delivery.ack();                        // confirmed; StaleDeliveryError on hard failure
 await delivery.retry({ delayMs?, reason? }); // on final attempt: dead-letters ("max attempts exhausted", error=reason)
 await delivery.deadLetter({ reason, error? });

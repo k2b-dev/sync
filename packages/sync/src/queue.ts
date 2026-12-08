@@ -4,7 +4,7 @@ import { AckPolicy, DeliverPolicy, DiscardPolicy, JetStreamApiError, RetentionPo
 import type { JsMsg } from "@nats-io/jetstream";
 import { decodeEnvelope, encodeEnvelope, extNumber, extString } from "./codec.ts";
 import type { Envelope, JsonValue } from "./codec.ts";
-import { confirmedAck, emitRun, runPullLoop, settleSuccess } from "./consume.ts";
+import { confirmedAck, emitRun, isNoResponders, readStreamOrdered, runPullLoop, settleSuccess } from "./consume.ts";
 import { NotFoundError, StoreFullError, SyncUsageError, asError } from "./errors.ts";
 import { assertName, dlqStreamName, resourceIdentity, streamName, subjectRoot, subjectToken, assertSubjectLength } from "./naming.ts";
 import type { SyncResourceKind } from "./naming.ts";
@@ -809,6 +809,12 @@ export const createQueueCore = <T, D = T>(
             const queueDelivery = await toDelivery(msg);
             if (queueDelivery !== null) return queueDelivery;
           }
+        } catch (error) {
+          // A leader change is not an idle queue: retry within the wait
+          // budget, then report the failure rather than an empty queue.
+          if (!isNoResponders(error) || Date.now() >= deadline) throw error;
+          await Bun.sleep(25);
+          continue;
         } finally {
           receiveOptions.signal?.removeEventListener("abort", stop);
           controller.signal.removeEventListener("abort", stop);
@@ -848,23 +854,14 @@ export const createQueueCore = <T, D = T>(
     const ctx = await runtime.context();
     const info = await ctx.jsm.streams.info(dlqStream).catch(() => null);
     if (info === null || info.state.messages === 0) return;
-    const consumer = await ctx.js.consumers.get(dlqStream);
-    // Bounded fetch rounds: per-delivery pending gives deterministic
-    // termination, and an empty round covers entries deleted between the
-    // info call and the read (an open-ended consume would hang there).
-    while (true) {
-      const batch = await consumer.fetch({ max_messages: 256, expires: 2_000 });
-      let delivered = 0;
-      for await (const msg of batch) {
-        delivered += 1;
-        try {
-          yield { seq: msg.seq, envelope: decodeEnvelope(msg.data) };
-        } catch {
-          // Skip foreign messages.
-        }
-        if (msg.info.pending === 0) return;
+    // Bounded fetch rounds end at the last pending entry or an empty round;
+    // an open-ended consume would hang on concurrently deleted entries.
+    for await (const msg of readStreamOrdered(ctx, dlqStream, 1, { max_messages: 256, expires: 2_000 })) {
+      try {
+        yield { seq: msg.seq, envelope: decodeEnvelope(msg.data) };
+      } catch {
+        // Skip foreign messages.
       }
-      if (delivered === 0) return;
     }
   };
 
@@ -898,19 +895,18 @@ export const createQueueCore = <T, D = T>(
       const ctx = await runtime.context();
       const state = (await ctx.jsm.streams.info(dlqStream)).state;
       if (state.messages === 0 || after >= state.last_seq) return { entries: [], nextCursor: null };
-      const consumer = await ctx.js.consumers.get(dlqStream, { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: after + 1 });
-      try {
-        const entries: (DeadLetter<D> & { streamSequence: number })[] = [];
-        let lastSequence = after;
-        let more = false;
-        const batch = await consumer.fetch({ max_messages: limit, expires: 1_000 });
-        for await (const msg of batch) {
-          lastSequence = msg.seq;
-          more = msg.info.pending > 0;
-          try { entries.push({ ...toDeadLetter(decodeEnvelope(msg.data)), streamSequence: msg.seq }); } catch { /* foreign entries still advance the cursor */ }
-        }
-        return { entries, nextCursor: more ? String(lastSequence) : null };
-      } finally { await consumer.delete().catch(() => {}); }
+      const entries: (DeadLetter<D> & { streamSequence: number })[] = [];
+      let lastSequence = after;
+      let more = false;
+      let read = 0;
+      for await (const msg of readStreamOrdered(ctx, dlqStream, after + 1, { max_messages: limit, expires: 1_000 })) {
+        read += 1;
+        lastSequence = msg.seq;
+        more = msg.info.pending > 0;
+        try { entries.push({ ...toDeadLetter(decodeEnvelope(msg.data)), streamSequence: msg.seq }); } catch { /* foreign entries still advance the cursor */ }
+        if (read >= limit) break;
+      }
+      return { entries, nextCursor: more ? String(lastSequence) : null };
     },
     get: async ({ messageId, streamSequence }) => {
       if (!Number.isSafeInteger(streamSequence) || streamSequence < 1) throw new SyncUsageError("DLQ streamSequence must be positive");
