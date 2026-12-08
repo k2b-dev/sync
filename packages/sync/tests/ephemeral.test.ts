@@ -311,6 +311,8 @@ describe("hardening regressions", () => {
     try {
       expect(await state.delete({ key: "live" })).toBe(true);
     } finally { follower.restore(); }
+    // Leader reads only: the lagging follower was never asked.
+    expect(follower.answered()).toBe(0);
     expect((await state.snapshot()).entries).toEqual([]);
     expect(await state.delete({ key: "live" })).toBe(false);
   });
@@ -322,6 +324,8 @@ describe("hardening regressions", () => {
     try {
       expect(await state.touch({ key: "live" })).toBe(true);
     } finally { follower.restore(); }
+    // Leader reads only: the lagging follower was never asked.
+    expect(follower.answered()).toBe(0);
     const [entry] = (await state.snapshot()).entries;
     expect(Number(entry?.revision)).toBeGreaterThan(Number(written.revision));
   });
