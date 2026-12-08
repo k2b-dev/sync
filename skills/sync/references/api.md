@@ -78,7 +78,7 @@ const worker = await q.process({ concurrency?, signal? }, async (message) => {
 });
 
 const reader = await q.reader();            // unpartitioned queues only
-const delivery = await reader.receive({ waitMs? }); // null on timeout; min wait 1s
+const delivery = await reader.receive({ waitMs? }); // null on timeout; min wait 1s; retries a transient 503 pull within waitMs
 await delivery.ack();                        // confirmed; StaleDeliveryError on hard failure
 await delivery.retry({ delayMs?, reason? }); // on final attempt: dead-letters ("max attempts exhausted", error=reason)
 await delivery.deadLetter({ reason, error? });
@@ -325,7 +325,7 @@ await e.upsert({ tenantId?, key, value, ttlMs? });  // → EphemeralEntry { key,
 // snapshot/watch entries omit expiresAt (custom per-key TTLs are unknowable on read)
 await e.touch({ tenantId?, key, ttlMs? });          // boolean; CAS-guarded republish with fresh TTL
 await e.delete({ tenantId?, key });                 // boolean
-await e.snapshot({ tenantId?, prefix? });           // { entries, revision }; SnapshotOverflowError beyond maxEntries
+await e.snapshot({ tenantId?, prefix? });           // { entries, revision }; SnapshotOverflowError beyond maxEntries; leader reads: restricted accounts need STREAM.INFO + STREAM.MSG.GET on KV_<bucket>
 for await (const ev of e.watch({ tenantId?, prefix?, after?, signal? })) {
   // { type: "upsert", entry } | { type: "delete"|"expire", key } | { type: "resync_required", requested, firstAvailable }
 }
