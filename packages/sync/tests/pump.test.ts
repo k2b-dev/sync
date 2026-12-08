@@ -7,7 +7,8 @@ import type { Sync } from "../src/sync.ts";
 import type { SyncEvent } from "../src/events.ts";
 import { SubjectIndexOverflowError } from "../src/errors.ts";
 import { connectToCluster, uniqueName } from "./cluster.ts";
-import { cleanupNamespaces, testNamespace, waitFor } from "./helpers.ts";
+import { cleanupNamespaces, followerNotFound, testNamespace, waitFor } from "./helpers.ts";
+import { kvBucketName, resourceIdentity } from "../src/naming.ts";
 
 type Input = { total: number };
 type Item = { key: string };
@@ -395,5 +396,60 @@ describe("run lifecycle events", () => {
     expect(events.filter((e) => e.type === "pump_run_started" && e.detail?.key === "ok")).toHaveLength(2);
     await worker.drain();
     await observed.drain({ timeoutMs: 2_000 });
+  }, 45_000);
+});
+
+// Every pump decision reads the run record from the stream leader (#25 class).
+describe("lagging follower reads", () => {
+  const follower = (id: string) => followerNotFound(nc, `KV_${kvBucketName(resourceIdentity(namespace, "pump", id))}`);
+
+  test("a started run still executes", async () => {
+    const dispatched: string[] = [];
+    const pump = sync.pump<Input, number, Item>({
+      id: "follower-execute", pull: pagedPull(2),
+      dispatch: async ({ item }) => { dispatched.push(item.key); },
+    });
+    await pump.start({ key: "run", input: { total: 2 } });
+    const lagging = follower("follower-execute");
+    const worker = await pump.process();
+    try {
+      await waitFor(() => dispatched.length === 2, 10_000);
+    } finally { lagging.restore(); await worker.drain(); }
+    expect((await pump.get({ key: "run" }))?.status).toBe("completed");
+  }, 30_000);
+
+  test("cancel() stops a running run", async () => {
+    let dispatched = 0;
+    const pump = sync.pump<Input, number, Item>({
+      id: "follower-cancel", batchSize: 1, pull: pagedPull(1),
+      dispatch: async () => { dispatched += 1; await Bun.sleep(100); },
+    });
+    await pump.start({ key: "run", input: { total: 100 } });
+    const worker = await pump.process();
+    try {
+      await waitFor(() => dispatched >= 1, 15_000);
+      const lagging = follower("follower-cancel");
+      try {
+        expect(await pump.cancel({ key: "run" })).toBe(true);
+      } finally { lagging.restore(); }
+      expect((await pump.get({ key: "run" }))?.status).toBe("canceled");
+    } finally { await worker.drain(); }
+  }, 30_000);
+
+  test("start() after a terminal run creates a new run", async () => {
+    const pump = sync.pump<Input, number, Item>({ id: "follower-restart", pull: pagedPull(5), dispatch: async () => {} });
+    await pump.start({ key: "run", input: { total: 1 } });
+    const worker = await pump.process();
+    try {
+      await waitFor(async () => (await pump.get({ key: "run" }))?.status === "completed", 15_000);
+      const lagging = follower("follower-restart");
+      try {
+        await pump.start({ key: "run", input: { total: 3 } });
+      } finally { lagging.restore(); }
+      await waitFor(async () => {
+        const state = await pump.get({ key: "run" });
+        return state?.status === "completed" && state.input.total === 3;
+      }, 15_000);
+    } finally { await worker.drain(); }
   }, 45_000);
 });

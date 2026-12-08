@@ -5,7 +5,7 @@ import { decodeJson, encodeJson } from "./codec.ts";
 import type { JsonValue } from "./codec.ts";
 import { runPullLoop } from "./consume.ts";
 import { PayloadTooLargeError, SubjectIndexOverflowError, asError } from "./errors.ts";
-import { kvCasPut, kvSubjectKeys } from "./kv.ts";
+import { kvCasPut, kvReadAuthoritative, kvSubjectKeys } from "./kv.ts";
 import { assertName, kvBucketName, resourceIdentity, subjectRoot, subjectToken, decodeSubjectToken } from "./naming.ts";
 import { ensureConsumer, ensureKv, ensureStream, toStorageType } from "./resources.ts";
 import type { ProvisionContext } from "./resources.ts";
@@ -217,14 +217,16 @@ export const createPump = <Input, Cursor, Item extends PumpItem>(
   const readRunKey = async (
     key: string,
   ): Promise<{ record: PumpRecord<Input, Cursor, Item> | null; lastRevision: number }> => {
-    const store = await getKv();
-    const entry = await store.get(runKey(key));
-    if (entry === null) return { record: null, lastRevision: 0 };
-    if (entry.operation !== "PUT") return { record: null, lastRevision: entry.revision };
+    await getKv();
+    const ctx = await runtime.context();
+    // Read the leader: every caller decides a write on this state, and a
+    // lagging follower can report a live run missing or an older status.
+    const { data, revision } = await kvReadAuthoritative(ctx, bucket, runKey(key));
+    if (data === null) return { record: null, lastRevision: revision };
     try {
-      return { record: decodeJson<PumpRecord<Input, Cursor, Item>>(entry.value), lastRevision: entry.revision };
+      return { record: decodeJson<PumpRecord<Input, Cursor, Item>>(data), lastRevision: revision };
     } catch {
-      return { record: null, lastRevision: entry.revision };
+      return { record: null, lastRevision: revision };
     }
   };
 

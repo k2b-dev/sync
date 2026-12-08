@@ -253,7 +253,7 @@ await p.cancel({ key });                // boolean, stops at the next checkpoint
 await p.reconcile();                    // { requeued }; throws SubjectIndexOverflowError beyond one subject page
 ```
 
-Cursor advances only after every page item is checkpointed; a crash repeats only items finished after their last confirmed checkpoint.
+Cursor advances only after every page item is checkpointed; a crash repeats only items finished after their last confirmed checkpoint. Run state is read from the stream leader: restricted accounts need STREAM.INFO + STREAM.MSG.GET on the pump's KV_<bucket>, also for start/get/cancel only.
 
 Observe events: `pump_run_started { key }` once per created/restarted run, `pump_run_settled { key, status: completed|failed|canceled, dispatched, failureCount, durationMs, error? }` exactly once per run at its terminal transition (emitted by whichever process performed it, including `cancel()`). `durationMs` is measured from `start()` and includes queued/waiting time, unlike `handler_settled.durationMs` (handler time only).
 
