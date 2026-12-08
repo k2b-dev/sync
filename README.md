@@ -178,6 +178,8 @@ for await (const event of events.follow({ tenantId: workspaceId, after: cursor }
 await events.process({ consumer: "search-indexer", concurrency: 4 }, async (event) => index(event));
 ```
 
+`replay()`, `follow()` and `hub()` subscribers reopen their read consumer at once after a NATS 503 "no responders" pull (a consumer not yet routed, or a leader change), continuing after the last delivered event and backing off from 25 ms to 250 ms. Without that, the NATS client would wait two missed heartbeats (30 s). They fail only when neither an event nor an idle check succeeded for one NATS API timeout.
+
 Cursors are opaque and resource-bound (`CursorMismatchError` elsewhere). If a cursor points below the retained window — in `replay()`, `follow()`, or a fresh `process({ start: { after } })` consumer — Sync throws `RetentionGapError` instead of silently skipping; its `resumeAfter` cursor resumes from the first retained event without losing it. `live()` events carry no cursor and are suitable for invalidate-then-read, not as durable acceptance evidence.
 
 `tenantId` on replay/follow is filtered on the server: a tenant-scoped read receives only that tenant's events, however many other tenants share the topic. That makes **one topic with `tenantId` per entity** the recommended shape for per-entity logs (documents, records, mailboxes). JetStream reserves every stream's `maxBytes` (times replicas) against the account, so a topic per entity multiplies the reservation by the number of entities; a shared topic keeps it constant.

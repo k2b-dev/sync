@@ -4,6 +4,7 @@ import type { NatsConnection } from "@nats-io/nats-core";
 import { createSync } from "../src/sync.ts";
 import type { Sync } from "../src/sync.ts";
 import { ConflictError, CursorMismatchError, ResourceDriftError, RetentionGapError, SyncUsageError } from "../src/errors.ts";
+import { resourceIdentity, streamName } from "../src/naming.ts";
 import { connectToCluster, uniqueName } from "./cluster.ts";
 import { cleanupNamespaces, collect, testNamespace, waitFor } from "./helpers.ts";
 
@@ -17,6 +18,35 @@ const topicConfig = (id: string) => ({
   id,
   retention: { maxAgeMs: 60 * 60 * 1_000, maxBytes: 64 * 1024 * 1024 },
 });
+
+// Bounds a single wait so a stall fails with its own message, not the test timeout.
+const within = async <V>(promise: Promise<V>, ms: number, what: string): Promise<V> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${what}: nothing within ${ms} ms`)), ms); }),
+    ]);
+  } finally { clearTimeout(timer); }
+};
+
+// Redirect the first pull on a topic stream to a consumer that does not
+// exist: the real server answers it with a 503 "no responders" status, as
+// for a just-created consumer whose pull subject is not routed yet (#32).
+const failPulls = (id: string, fail: (pull: number) => boolean = (pull) => pull === 1) => {
+  const stream = streamName(resourceIdentity(namespace, "topic", id));
+  const publish = nc.publish.bind(nc);
+  let pulls = 0;
+  let injected = 0;
+  nc.publish = (subject, payload, options) => {
+    if (subject.startsWith(`$JS.API.CONSUMER.MSG.NEXT.${stream}.`) && fail(++pulls)) {
+      injected += 1;
+      return publish(`$JS.API.CONSUMER.MSG.NEXT.${stream}.missing`, payload, options);
+    }
+    return publish(subject, payload, options);
+  };
+  return { injected: () => injected, restore: () => { nc.publish = publish; } };
+};
 
 beforeAll(async () => {
   nc = await connectToCluster({ name: "topic-test" });
@@ -603,20 +633,61 @@ describe("hub lifecycle and head", () => {
     let finished = false;
     while (!finished) {
       let taken = 0;
-      for await (const e of topic.hub().subscribe({ after: cursor })) {
-        seen.push(e.sequence);
-        cursor = e.cursor;
-        taken += 1;
-        if (e.data.n === total) {
-          finished = true;
-          break;
+      const hop = topic.hub().subscribe({ after: cursor })[Symbol.asyncIterator]();
+      try {
+        while (taken < 8 && !finished) {
+          const next = await within(hop.next(), 10_000, `hub subscriber after sequence ${topic.cursorSequence(cursor)} (${seen.length} of ${total} seen)`);
+          if (next.done === true) throw new Error(`hub subscription ended after sequence ${topic.cursorSequence(cursor)}`);
+          const e = next.value;
+          seen.push(e.sequence);
+          cursor = e.cursor;
+          taken += 1;
+          if (e.data.n === total) finished = true;
         }
-        if (taken >= 8) break;
-      }
+      } finally { await Promise.race([hop.return?.(), Bun.sleep(1_000)]); }
       await Bun.sleep(30);
     }
     await publishing;
     const expected = Array.from({ length: total }, (_, i) => anchor.streamSequence + 1 + i);
     expect(seen).toEqual(expected);
+  }, 30_000);
+
+  test("a 503 on a live tail's first pull does not stall delivery", async () => {
+    const topic = sync.topic<Event>(topicConfig("tail-503"));
+    const anchor = await topic.publish({ data: { n: 0 } });
+    const injection = failPulls("tail-503");
+    const hop = topic.hub().subscribe({ after: anchor.cursor })[Symbol.asyncIterator]();
+    try {
+      const first = hop.next(); // starts the shared follower
+      await waitFor(() => injection.injected() === 1);
+      await topic.publish({ data: { n: 1 } });
+      expect((await within(first, 5_000, "live tail after a 503")).value?.data.n).toBe(1);
+    } finally { injection.restore(); await Promise.race([hop.return?.(), Bun.sleep(1_000)]); }
+  }, 20_000);
+
+  test("a 503 on a replay's first pull does not stall the replay", async () => {
+    const topic = sync.topic<Event>(topicConfig("replay-503"));
+    const anchor = await topic.publish({ data: { n: 0 } });
+    await topic.publish({ data: { n: 1 } });
+    await topic.publish({ data: { n: 2 } });
+    const injection = failPulls("replay-503");
+    try {
+      const events = await within(collect(topic.replay({ after: anchor.cursor })), 5_000, "replay after a 503");
+      expect(events.map((e) => e.data.n)).toEqual([1, 2]);
+    } finally { injection.restore(); }
+    expect(injection.injected()).toBe(1);
+  }, 20_000);
+
+  test("a lasting 503 fails a replay after the NATS API timeout", async () => {
+    const topic = sync.topic<Event>(topicConfig("replay-503-lasting"));
+    const anchor = await topic.publish({ data: { n: 0 } });
+    await topic.publish({ data: { n: 1 } });
+    const injection = failPulls("replay-503-lasting", () => true);
+    try {
+      await expect(within(collect(topic.replay({ after: anchor.cursor })), 15_000, "lasting 503 replay")).rejects.toThrow("no responders");
+    } finally { injection.restore(); }
+    // Backoff up to 250 ms keeps an outage to a few dozen attempts.
+    expect(injection.injected()).toBeGreaterThan(1);
+    expect(injection.injected()).toBeLessThan(40);
   }, 30_000);
 });

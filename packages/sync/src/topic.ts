@@ -1,5 +1,5 @@
 import { AckPolicy, DeliverPolicy, DiscardPolicy, JetStreamApiError, RetentionPolicy } from "@nats-io/jetstream";
-import type { Consumer, JsMsg } from "@nats-io/jetstream";
+import type { Consumer, ConsumerMessages, JsMsg } from "@nats-io/jetstream";
 import { headers as natsHeaders } from "@nats-io/nats-core";
 import { decodeEnvelope, encodeEnvelope, extNumber, extString } from "./codec.ts";
 import type { Envelope, JsonValue } from "./codec.ts";
@@ -590,12 +590,33 @@ export const createTopic = <T>(
       if (target < startSeq) return;
     }
 
-    const consumer = await ctx.js.consumers.get(stream, {
-      filter_subjects: [subject],
-      deliver_policy: startSeq <= 1 ? DeliverPolicy.All : DeliverPolicy.StartSequence,
-      ...(startSeq > 1 ? { opt_start_seq: startSeq } : {}),
-    });
-    const messages = await consumer.consume({ max_messages: 256 });
+    // After a pull 503 (a new consumer's pull subject not routed yet, or a
+    // leader change) consume() only re-pulls after two missed heartbeats,
+    // 30 s by default (#32). Reopen at once from the next undelivered
+    // sequence instead, backing off from 25 ms to 250 ms; give up when no
+    // message or idle check succeeded for one NATS API timeout.
+    let resumeSeq = startSeq;
+    let noResponders = false;
+    let retryUntil: number | undefined;
+    let delayMs = 25;
+    const open = async (): Promise<{ consumer: Consumer; messages: ConsumerMessages }> => {
+      const consumer = await ctx.js.consumers.get(stream, {
+        filter_subjects: [subject],
+        deliver_policy: resumeSeq <= 1 ? DeliverPolicy.All : DeliverPolicy.StartSequence,
+        ...(resumeSeq > 1 ? { opt_start_seq: resumeSeq } : {}),
+      });
+      const opened = await consumer.consume({ max_messages: 256 });
+      void (async () => {
+        for await (const status of opened.status()) {
+          if (status.type !== "no_responders") continue;
+          noResponders = true;
+          opened.stop();
+          return;
+        }
+      })().catch(() => {});
+      return { consumer, messages: opened };
+    };
+    let { consumer, messages } = await open();
     const onAbort = (): void => messages.stop();
     options.signal?.addEventListener("abort", onAbort, { once: true });
     if (options.signal?.aborted) onAbort();
@@ -608,12 +629,14 @@ export const createTopic = <T>(
       if (proven !== null && first > proven + 1) throw gapError(identity, proven + 1, first);
       proven = Math.max(proven ?? 0, through);
     };
-    const next = withIdleTimeout(messages[Symbol.asyncIterator]());
+    let next = withIdleTimeout(messages[Symbol.asyncIterator]());
     try {
       while (true) {
         const winner = await next(5_000);
         if (winner === "idle") {
           if (options.signal?.aborted) return;
+          retryUntil = undefined;
+          delayMs = 25;
           // Read the head BEFORE the consumer's pending count: every event at
           // or below that head was stored before the count was taken.
           const current = (await ctx.jsm.streams.info(stream)).state;
@@ -624,7 +647,20 @@ export const createTopic = <T>(
           if (proven !== null && current.first_seq > proven + 1) throw gapError(identity, proven + 1, current.first_seq);
           continue;
         }
-        if (winner.done === true) return;
+        if (winner.done === true) {
+          if (!noResponders || options.signal?.aborted) return;
+          const now = performance.now();
+          retryUntil ??= now + (ctx.jsm.getOptions().timeout ?? 5_000);
+          if (now + delayMs >= retryUntil) throw new Error(`topic ${config.id}: no responders for its read consumer`);
+          await Bun.sleep(delayMs);
+          delayMs = Math.min(delayMs * 2, 250);
+          if (options.signal?.aborted) return;
+          noResponders = false;
+          void consumer.delete().catch(() => {});
+          ({ consumer, messages } = await open());
+          next = withIdleTimeout(messages[Symbol.asyncIterator]());
+          continue;
+        }
         // Drain what is already buffered so one window check covers the batch.
         const batch: JsMsg[] = [winner.value];
         while (batch.length < 256 && messages.getPending() > 0) {
@@ -632,6 +668,9 @@ export const createTopic = <T>(
           if (buffered === "idle" || buffered.done === true) break;
           batch.push(buffered.value);
         }
+        resumeSeq = batch[batch.length - 1]!.seq + 1;
+        retryUntil = undefined;
+        delayMs = 25;
         const inRange = batch.filter((msg) => msg.seq <= target);
         if (inRange.length > 0) {
           const last = inRange[inRange.length - 1]!.seq;
