@@ -985,3 +985,50 @@ describe("idempotent scheduler deletion across replicas", () => {
     }), 30_000);
   }
 });
+
+describe("deleted schedule markers", () => {
+  // Permanent PURGE subjects filled the definition index until list() hit
+  // SubjectIndexOverflowError with no live schedules left (#28).
+  test("deletion markers leave the index after the API timeout; a recreated schedule survives", async () => {
+    const namespace = testNamespace();
+    const nc = await connectToCluster({ name: "scheduler-purge-ttl" });
+    const sync = createSync({ connection: nc, namespace, application: "tests" });
+    try {
+      const scheduler = sync.scheduler({ id: "markers" });
+      const definition = (id: string) => ({ id, cron: "0 0 1 1 *", process: async () => {} });
+      await scheduler.create(definition("gone"));
+      await scheduler.create(definition("kept"));
+      const worker = await scheduler.process();
+      for (const id of ["gone", "kept"]) {
+        const { runId } = await scheduler.runNow({ id, requestId: "r1" });
+        expect((await scheduler.awaitRun({ id, runId, timeoutMs: 10_000 })).completed).toBe(true);
+      }
+      await worker.drain();
+
+      expect(await scheduler.delete({ id: "gone" })).toBe(true);
+      expect(await scheduler.delete({ id: "kept" })).toBe(true);
+      expect(await scheduler.create(definition("kept"))).toEqual({ created: true, updated: false });
+
+      const jsm = await jetstreamManager(nc);
+      const bucket = `S6_SK_${resourceIdentity(namespace, "scheduler", "markers").hash}`;
+      const indexed = async (): Promise<string[]> => {
+        const info = await jsm.streams.info(`KV_${bucket}`, { subjects_filter: `$KV.${bucket}.>` });
+        return Object.keys(info.state.subjects ?? {}).map((subject) => subject.slice(`$KV.${bucket}.`.length)).toSorted();
+      };
+      const gone = [`def.${subjectToken("gone", "schedule id")}`, `run.${subjectToken("gone", "schedule id")}`];
+      // Markers exist right after deletion, then expire after the client API timeout.
+      expect(await indexed()).toEqual(expect.arrayContaining(gone));
+      await waitFor(async () => (await indexed()).every((subject) => !gone.includes(subject)), 15_000);
+      expect(await indexed()).toEqual([`def.${subjectToken("kept", "schedule id")}`]);
+      expect((await scheduler.list()).map((info) => info.id)).toEqual(["kept"]);
+      expect(await scheduler.get({ id: "kept" })).not.toBeNull();
+      expect(await scheduler.get({ id: "gone" })).toBeNull();
+    } finally {
+      try { await sync.drain({ timeoutMs: 2_000 }); }
+      finally {
+        try { await cleanupNamespaces(nc, [namespace]); }
+        finally { await nc.close(); }
+      }
+    }
+  }, 30_000);
+});

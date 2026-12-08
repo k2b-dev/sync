@@ -7,7 +7,7 @@ import { decodeJson, encodeJson } from "./codec.ts";
 import type { JsonValue } from "./codec.ts";
 import { confirmedAck, emitRun, runPullLoop, settleSuccess } from "./consume.ts";
 import { ConflictError, NotFoundError, SyncUsageError, asError } from "./errors.ts";
-import { isCasConflict, kvReadAuthoritative, kvSubjectKeys } from "./kv.ts";
+import { isCasConflict, kvPurge, kvReadAuthoritative, kvSubjectKeys } from "./kv.ts";
 import { assertName, consumerName, resourceIdentity, streamName, subjectRoot, subjectToken, decodeSubjectToken } from "./naming.ts";
 import { ensureConsumer, ensureKv, ensureStream, setConsumerPause, toStorageType } from "./resources.ts";
 import type { ProvisionContext } from "./resources.ts";
@@ -471,7 +471,11 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     runtime.assertActive();
     await declaration.ready();
     const ctx = await runtime.context();
-    const store = await getKv();
+    await getKv();
+    // Deleted state reads as absent with or without a marker. The marker only
+    // has to outlive concurrent CAS retries, which stop at the API timeout;
+    // a permanent one would fill the definition index (#28).
+    const markerTtl = `${Math.max(1, Math.ceil((ctx.jsm.getOptions().timeout ?? 5_000) / 1_000))}s`;
     // Bound every purge before reading the definition: a create that starts
     // after an absent-definition read owns newer messages and must survive.
     const firstSequence = (await ctx.jsm.streams.info(stream)).state.last_seq;
@@ -482,7 +486,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
       const deadline = performance.now() + (ctx.jsm.getOptions().timeout ?? 0);
       for (;;) {
         try {
-          await store.purge(defKey(input.id), { previousSeq: existing.revision });
+          await kvPurge(ctx, bucket, defKey(input.id), existing.revision, markerTtl);
           break;
         } catch (error) {
           if (!isCasConflict(error)) throw error;
@@ -518,7 +522,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
       }
     }
     if (run.data !== null) {
-      try { await store.purge(runKey(input.id), { previousSeq: run.revision }); }
+      try { await kvPurge(ctx, bucket, runKey(input.id), run.revision, markerTtl); }
       catch (error) { if (!isCasConflict(error)) throw error; }
     }
     // A filtered purge can advance a consumer past retained new work. Reset
