@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { headers } from "@nats-io/nats-core";
 import type { NatsConnection } from "@nats-io/nats-core";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { StreamInfoRequestOptions } from "@nats-io/jetstream";
@@ -8,7 +9,7 @@ import { createSync } from "../src/sync.ts";
 import type { Sync } from "../src/sync.ts";
 import { SnapshotOverflowError } from "../src/errors.ts";
 import type { EphemeralEvent } from "../src/ephemeral.ts";
-import { subjectToken } from "../src/naming.ts";
+import { kvBucketName, resourceIdentity, subjectToken } from "../src/naming.ts";
 import { connectToCluster, uniqueName } from "./cluster.ts";
 import { cleanupNamespaces, testNamespace, waitFor } from "./helpers.ts";
 
@@ -285,6 +286,45 @@ describe("hardening regressions", () => {
     }
     if (writerError !== undefined) throw writerError;
   }, 30_000);
+
+  // A lagging follower answers every direct read with not-found while the
+  // leader still holds the PUT (#25).
+  const followerNotFound = (id: string) => {
+    const prefix = `$JS.API.DIRECT.GET.KV_${kvBucketName(resourceIdentity(namespace, "ephemeral", id))}.`;
+    const request = nc.request.bind(nc);
+    let answered = 0;
+    nc.request = async (subject, payload, options) => {
+      const response = await request(subject, payload, options);
+      if (!subject.startsWith(prefix)) return response;
+      answered += 1;
+      return new Proxy(response, {
+        get: (message, property, receiver) => property === "headers" ? headers(404, "Message Not Found") : Reflect.get(message, property, receiver),
+      });
+    };
+    return { answered: () => answered, restore: () => { nc.request = request; } };
+  };
+
+  test("delete removes a live key that a lagging follower reports missing", async () => {
+    const state = sync.ephemeral<number>({ id: "delete-follower", ttlMs: 60_000 });
+    await state.upsert({ key: "live", value: 1 });
+    const follower = followerNotFound("delete-follower");
+    try {
+      expect(await state.delete({ key: "live" })).toBe(true);
+    } finally { follower.restore(); }
+    expect((await state.snapshot()).entries).toEqual([]);
+    expect(await state.delete({ key: "live" })).toBe(false);
+  });
+
+  test("touch refreshes a live key that a lagging follower reports missing", async () => {
+    const state = sync.ephemeral<number>({ id: "touch-follower", ttlMs: 60_000 });
+    const written = await state.upsert({ key: "live", value: 1 });
+    const follower = followerNotFound("touch-follower");
+    try {
+      expect(await state.touch({ key: "live" })).toBe(true);
+    } finally { follower.restore(); }
+    const [entry] = (await state.snapshot()).entries;
+    expect(Number(entry?.revision)).toBeGreaterThan(Number(written.revision));
+  });
 
   test("touch never reverts a concurrent upsert (CAS heartbeat)", async () => {
     const state = sync.ephemeral<{ v: number }>({ id: "touch-cas", ttlMs: 60_000 });

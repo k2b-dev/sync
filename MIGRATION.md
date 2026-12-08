@@ -12,6 +12,8 @@ Weekday `7` means Sunday and is normalized for NATS. An older failed create may 
 
 Since 7.3.0, `ephemeral.snapshot()` reads values from the stream leader instead of a possibly lagging replica. Subject-restricted NATS accounts need `$JS.API.STREAM.MSG.GET.KV_<bucket>` (next to the existing `$JS.API.STREAM.INFO.KV_<bucket>`) as publish permissions, with inbox replies, for every ephemeral bucket they snapshot. Without that grant, snapshots fail. Unrestricted accounts need no change.
 
+After 7.3, `ephemeral.touch()` and `delete()` also read the key from the leader (#25). The same two grants then apply to every ephemeral bucket an account touches or deletes, even if it never takes a snapshot.
+
 ## Smaller default stores
 
 JetStream reserves a stream's whole `max_bytes` on every replica as soon as the stream exists. In 6.x, a queue or job declared without `retention` got 1 GiB for its work stream and another 1 GiB for its dead-letter stream, so every such declaration reserved 2 GiB per replica.
