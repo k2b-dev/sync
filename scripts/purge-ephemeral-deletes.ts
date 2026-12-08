@@ -3,6 +3,9 @@ import { JetStreamApiError, jetstream, jetstreamManager } from "@nats-io/jetstre
 import type { ApiError, StreamInfo } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/nats-core";
 
+// Removal markers older releases wrote without Nats-TTL, per Sync resource kind.
+const legacyMarker: Record<string, string> = { ephemeral: "DEL", scheduler: "PURGE" };
+
 /** One-off upgrade maintenance, never part of a snapshot or resource startup. */
 export const purgeEphemeralDeletes = async (
   nc: NatsConnection,
@@ -19,8 +22,9 @@ export const purgeEphemeralDeletes = async (
   const info = await jsm.streams.info(stream);
   const metadata = info.config.metadata;
   const markerTTL = (info.config.subject_delete_marker_ttl ?? 0) / 1_000_000;
-  if (metadata?.["sync.managed"] !== "true" || metadata["sync.kind"] !== "ephemeral" || markerTTL <= 0) {
-    throw new Error("Expected a Sync-managed ephemeral bucket with a marker TTL");
+  const operation = legacyMarker[metadata?.["sync.kind"] ?? ""];
+  if (metadata?.["sync.managed"] !== "true" || operation === undefined || markerTTL <= 0) {
+    throw new Error("Expected a Sync-managed ephemeral or scheduler bucket with a marker TTL");
   }
   const cutoff = Date.now() - markerTTL;
   const timeout = js.getOptions().timeout;
@@ -47,10 +51,10 @@ export const purgeEphemeralDeletes = async (
     for (const subject of subjects) {
       try {
         const entry = await jsm.streams.getMessage(stream, { last_by_subj: subject });
-        if (entry.header.get("KV-Operation") !== "DEL" || entry.header.get("Nats-TTL") !== "" || entry.time.getTime() >= cutoff) continue;
+        if (entry.header.get("KV-Operation") !== operation || entry.header.get("Nats-TTL") !== "" || entry.time.getTime() >= cutoff) continue;
         candidates++;
         if (apply) {
-          // A PUT or fresh DEL after our read has a higher revision and survives.
+          // A PUT or fresh marker after our read has a higher revision and survives.
           const result = await jsm.streams.purge(stream, { filter: subject, seq: entry.seq + 1 });
           purged += result.purged;
           if (result.purged > 0) removedSubjects++;
@@ -74,7 +78,7 @@ if (import.meta.main) {
     "max-subjects": { type: "string" }, offset: { type: "string" }, apply: { type: "boolean" },
   } });
   if (values.help) {
-    console.log("SYNC_NATS_SERVERS=... [NATS_CREDS=<file>] bun scripts/purge-ephemeral-deletes.ts --bucket <exact bucket> --max-subjects <visit bound> [--offset <nextOffset>] [--apply]\nDry-run by default. Purges only legacy DEL revisions older than the bucket's marker TTL. Continue until complete, then verify from offset 0. Run after upgrading every writer.");
+    console.log("SYNC_NATS_SERVERS=... [NATS_CREDS=<file>] bun scripts/purge-ephemeral-deletes.ts --bucket <exact bucket> --max-subjects <visit bound> [--offset <nextOffset>] [--apply]\nDry-run by default. Purges only legacy TTL-less removal markers (ephemeral DEL, scheduler PURGE) older than the bucket's marker TTL. Continue until complete, then verify from offset 0. Run after upgrading every writer.");
   } else {
     if (!values.bucket || !/^[A-Za-z0-9_-]+$/.test(values.bucket) || !values["max-subjects"] || !process.env.SYNC_NATS_SERVERS) {
       throw new Error("Set SYNC_NATS_SERVERS and pass --bucket and --max-subjects; see --help");

@@ -7,7 +7,7 @@ import { decodeJson, encodeJson } from "./codec.ts";
 import type { JsonValue } from "./codec.ts";
 import { confirmedAck, emitRun, runPullLoop, settleSuccess } from "./consume.ts";
 import { ConflictError, NotFoundError, SyncUsageError, asError } from "./errors.ts";
-import { isCasConflict, kvReadAuthoritative, kvSubjectKeys } from "./kv.ts";
+import { isCasConflict, kvPurge, kvReadAuthoritative, kvSubjectKeys } from "./kv.ts";
 import { assertName, consumerName, resourceIdentity, streamName, subjectRoot, subjectToken, decodeSubjectToken } from "./naming.ts";
 import { ensureConsumer, ensureKv, ensureStream, setConsumerPause, toStorageType } from "./resources.ts";
 import type { ProvisionContext } from "./resources.ts";
@@ -471,7 +471,12 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
     runtime.assertActive();
     await declaration.ready();
     const ctx = await runtime.context();
-    const store = await getKv();
+    await getKv();
+    // Deleted state reads as absent with or without a marker, so correctness
+    // does not depend on this TTL. It only bounds how long a marker takes part
+    // in a concurrent create()'s CAS race; a permanent marker would fill the
+    // definition index list() reads (#28).
+    const markerTtl = `${Math.max(1, Math.ceil((ctx.jsm.getOptions().timeout ?? 5_000) / 1_000))}s`;
     // Bound every purge before reading the definition: a create that starts
     // after an absent-definition read owns newer messages and must survive.
     const firstSequence = (await ctx.jsm.streams.info(stream)).state.last_seq;
@@ -482,7 +487,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
       const deadline = performance.now() + (ctx.jsm.getOptions().timeout ?? 0);
       for (;;) {
         try {
-          await store.purge(defKey(input.id), { previousSeq: existing.revision });
+          await kvPurge(ctx, bucket, defKey(input.id), existing.revision, markerTtl);
           break;
         } catch (error) {
           if (!isCasConflict(error)) throw error;
@@ -499,6 +504,15 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
           }
           await Bun.sleep(25);
         }
+      }
+    } else {
+      // A deleted definition can still leave a marker, also a TTL-less one
+      // from an older release. Replace it, CAS on its revision, with an
+      // expiring marker so repeating delete() shrinks the index too.
+      const marker = await readState(defKey(input.id));
+      if (marker.data === null && marker.revision > 0) {
+        try { await kvPurge(ctx, bucket, defKey(input.id), marker.revision, markerTtl); }
+        catch (error) { if (!isCasConflict(error)) throw error; }
       }
     }
     if (registry.get(input.id) === registered) registry.delete(input.id);
@@ -517,8 +531,9 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
         await ctx.jsm.streams.purge(stream, { filter, seq: workCutoff + 1 });
       }
     }
-    if (run.data !== null) {
-      try { await store.purge(runKey(input.id), { previousSeq: run.revision }); }
+    // Also replaces a run-state marker (revision > 0) with an expiring one.
+    if (run.revision > 0) {
+      try { await kvPurge(ctx, bucket, runKey(input.id), run.revision, markerTtl); }
       catch (error) { if (!isCasConflict(error)) throw error; }
     }
     // A filtered purge can advance a consumer past retained new work. Reset

@@ -21,7 +21,7 @@ export const isCasConflict = (error: unknown): boolean =>
 type KvPublishOptions = {
   /** Per-message TTL as a Go duration string (e.g. "5s", "never"). */
   ttl?: string;
-  operation?: "DEL";
+  operation?: "DEL" | "PURGE";
 };
 
 const publish = async (
@@ -38,7 +38,7 @@ const publish = async (
     // Older values must not become visible again when this marker expires
     // in a bucket with history > 1 and longer per-key value TTLs.
     hdrs.set("Nats-Rollup", "sub");
-    // DEL is already a removal marker. Without this, its TTL expiry creates
+    // DEL/PURGE are already removal markers. Without this, TTL expiry creates
     // another server marker for a second markerTTL instead of removing it.
     hdrs.set("Nats-Marker-Reason", "Remove");
   }
@@ -60,6 +60,13 @@ export const kvPut = (
 /** A delete retained only for the bucket's watch-resume window. */
 export const kvDelete = (ctx: ProvisionContext, bucket: string, key: string, ttl: string): Promise<number> =>
   publish(ctx, bucket, key, new Uint8Array(), undefined, { ttl, operation: "DEL" });
+
+/**
+ * A CAS purge whose marker expires after ttl. Without a TTL the marker keeps
+ * its subject in the stream index forever (#28). Rejects on a lost CAS race.
+ */
+export const kvPurge = (ctx: ProvisionContext, bucket: string, key: string, previousSeq: number, ttl: string): Promise<number> =>
+  publish(ctx, bucket, key, new Uint8Array(), previousSeq, { ttl, operation: "PURGE" });
 
 /** CAS put; returns the new revision, or null on a lost expected-sequence race. */
 export const kvCasPut = async (
