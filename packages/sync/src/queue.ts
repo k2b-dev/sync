@@ -793,33 +793,44 @@ export const createQueueCore = <T, D = T>(
     const receive = async (receiveOptions: { waitMs?: number; signal?: AbortSignal } = {}) => {
       // Poison messages are dead-lettered and skipped within the wait budget.
       const deadline = Date.now() + (receiveOptions.waitMs ?? 5_000);
+      // A leader change is not an idle queue: retry a 503 within the wait
+      // budget, then report it rather than an empty queue.
+      let failure: unknown;
+      let delayMs = 25;
       while (!closed && !controller.signal.aborted && !receiveOptions.signal?.aborted) {
         const remaining = deadline - Date.now();
-        if (remaining <= 0) return null;
-        const consumer = await ctx.js.consumers.get(stream, durable);
-        // NATS requires a fetch expiry of at least one second.
-        const batch = await consumer.fetch({ max_messages: 1, expires: Math.max(remaining, 1_000) });
-        const stop = (): void => batch.stop();
-        receiveOptions.signal?.addEventListener("abort", stop, { once: true });
-        controller.signal.addEventListener("abort", stop, { once: true });
+        if (remaining <= 0) {
+          if (failure !== undefined) throw failure;
+          return null;
+        }
         let sawMessage = false;
+        const unsubscribe: (() => void)[] = [];
         try {
+          const consumer = await ctx.js.consumers.get(stream, durable);
+          // NATS requires a fetch expiry of at least one second.
+          const batch = await consumer.fetch({ max_messages: 1, expires: Math.max(remaining, 1_000) });
+          const stop = (): void => batch.stop();
+          for (const signal of [receiveOptions.signal, controller.signal]) {
+            signal?.addEventListener("abort", stop, { once: true });
+            unsubscribe.push(() => signal?.removeEventListener("abort", stop));
+          }
           for await (const msg of batch) {
             sawMessage = true;
             const queueDelivery = await toDelivery(msg);
             if (queueDelivery !== null) return queueDelivery;
           }
         } catch (error) {
-          // A leader change is not an idle queue: retry within the wait
-          // budget, then report the failure rather than an empty queue.
-          if (!isNoResponders(error) || Date.now() >= deadline) throw error;
-          await Bun.sleep(25);
+          if (!isNoResponders(error)) throw error;
+          failure = error;
+          await Bun.sleep(Math.min(delayMs, Math.max(deadline - Date.now(), 0)));
+          delayMs = Math.min(delayMs * 2, 250);
           continue;
         } finally {
-          receiveOptions.signal?.removeEventListener("abort", stop);
-          controller.signal.removeEventListener("abort", stop);
+          for (const remove of unsubscribe) remove();
         }
         if (!sawMessage) return null; // fetch expired empty — queue is idle
+        failure = undefined;
+        delayMs = 25;
       }
       return null;
     };

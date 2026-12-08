@@ -1,5 +1,6 @@
 import { DeliverPolicy, JetStreamError } from "@nats-io/jetstream";
 import type { Consumer, JsMsg } from "@nats-io/jetstream";
+import { NoRespondersError } from "@nats-io/nats-core";
 import type { EventHub } from "./events.ts";
 import { StaleDeliveryError, asError } from "./errors.ts";
 import type { ProvisionContext } from "./resources.ts";
@@ -10,18 +11,26 @@ import type { WorkerRuntime } from "./worker.ts";
 // ==========================
 
 /**
- * A 503 "no responders" pull status. NATS sends it while a new consumer's
- * pull subject is not routed yet or its leader moves. consume() recovers from
- * it, but fetch() ends with it as an error (#20).
+ * A 503 "no responders": a pull status, or a JetStream API request that found
+ * no responder. NATS sends it while a new consumer's pull subject is not
+ * routed yet or a leader moves. consume() recovers from a pull 503, but
+ * fetch() ends with it as an error (#20).
  */
-export const isNoResponders = (error: unknown): boolean =>
-  error instanceof JetStreamError && "code" in error && error.code === 503;
+export const isNoResponders = (error: unknown): boolean => {
+  for (let cause: unknown = error; cause instanceof Error; cause = cause.cause) {
+    if (cause instanceof NoRespondersError) return true;
+    if (cause instanceof JetStreamError && "code" in cause && cause.code === 503) return true;
+  }
+  return false;
+};
 
 /**
  * Read a stream from startSeq through short-lived ordered consumers until
- * the last pending message or an empty fetch. After a 503, continue after the
- * last yielded message in a new consumer; fail only when no message arrived
- * for one NATS API timeout. Breaking out of the loop deletes the consumer.
+ * the last pending message or an empty fetch. After a 503 while creating the
+ * consumer or pulling, continue after the last yielded message in a new
+ * consumer, backing off from 25 ms to 250 ms; fail only when no message
+ * arrived for one NATS API timeout. Breaking out of the loop deletes the
+ * consumer.
  */
 export async function* readStreamOrdered(
   ctx: Pick<ProvisionContext, "js" | "jsm">,
@@ -31,9 +40,11 @@ export async function* readStreamOrdered(
 ): AsyncGenerator<JsMsg> {
   let next = startSeq;
   let retryUntil: number | undefined;
+  let delayMs = 25;
   for (;;) {
-    const consumer = await ctx.js.consumers.get(stream, { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: next });
+    let consumer: Consumer | undefined;
     try {
+      consumer = await ctx.js.consumers.get(stream, { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: next });
       for (;;) {
         const batch = await consumer.fetch(fetch);
         let delivered = 0;
@@ -42,6 +53,7 @@ export async function* readStreamOrdered(
             delivered += 1;
             next = msg.seq + 1;
             retryUntil = undefined;
+            delayMs = 25;
             yield msg;
             if (msg.info.pending === 0) return;
           }
@@ -53,11 +65,12 @@ export async function* readStreamOrdered(
       if (!isNoResponders(error)) throw error;
       const now = performance.now();
       retryUntil ??= now + (ctx.jsm.getOptions().timeout ?? 5_000);
-      if (now >= retryUntil) throw error;
+      if (now + delayMs >= retryUntil) throw error;
     } finally {
-      await consumer.delete().catch(() => {});
+      await consumer?.delete().catch(() => {});
     }
-    await Bun.sleep(25);
+    await Bun.sleep(delayMs);
+    delayMs = Math.min(delayMs * 2, 250);
   }
 }
 

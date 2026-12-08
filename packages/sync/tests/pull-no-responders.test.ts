@@ -25,6 +25,38 @@ const injectNoResponders = (nc: NatsConnection, stream: string, fail: (pull: num
   return { injected: () => injected, restore: () => { nc.publish = publish; } };
 };
 
+// A JetStream API request without a responder, as during a meta leader change.
+const injectApiNoResponders = (nc: NatsConnection, prefix: string, fail: (call: number) => boolean) => {
+  const request = nc.request.bind(nc);
+  let calls = 0;
+  let injected = 0;
+  nc.request = (subject, payload, options) => {
+    if (subject.startsWith(prefix) && fail(++calls)) {
+      injected += 1;
+      return request(`${subject}.missing`.replace("$JS.API.", "$JS.MISSING."), payload, options);
+    }
+    return request(subject, payload, options);
+  };
+  return { injected: () => injected, restore: () => { nc.request = request; } };
+};
+
+// A pull the server rejects for another reason (400 Bad Request).
+const injectBadPull = (nc: NatsConnection, stream: string) => {
+  const publish = nc.publish.bind(nc);
+  let injected = 0;
+  nc.publish = (subject, payload, options) => {
+    if (subject.startsWith(`$JS.API.CONSUMER.MSG.NEXT.${stream}.`)) {
+      injected += 1;
+      return publish(subject, "{", options);
+    }
+    return publish(subject, payload, options);
+  };
+  return { injected: () => injected, restore: () => { nc.publish = publish; } };
+};
+
+const consumers = async (stream: string): Promise<number> =>
+  (await (await jetstreamManager(nc)).streams.info(stream)).state.consumer_count;
+
 const namespace = testNamespace();
 let nc: NatsConnection;
 let sync: Sync;
@@ -70,6 +102,7 @@ describe("a transient 503 on a pull", () => {
       } finally { injection.restore(); }
       expect(injection.injected()).toBe(1);
       expect(seen).toEqual([1, 2, 3]);
+      expect(await consumers(stream)).toBe(0);
     } finally { await jsm.streams.delete(stream); }
   }, 20_000);
 
@@ -93,6 +126,25 @@ describe("a transient 503 on a pull", () => {
     try { expect((await jobs.deadLetters.requeue({ messageId: entry!.messageId, idempotencyKey: "after-503" })).duplicate).toBe(false); }
     finally { injection.restore(); }
     expect(injection.injected()).toBe(1);
+    expect(await consumers(stream)).toBe(0);
+  }, 30_000);
+
+  test("a 503 while creating the read consumer is retried", async () => {
+    const { jobs, stream } = await deadJob("dlq-503-create");
+    const injection = injectApiNoResponders(nc, `$JS.API.CONSUMER.CREATE.${stream}`, (call) => call === 1);
+    try { expect(await jobs.deadLetters.list()).toHaveLength(3); }
+    finally { injection.restore(); }
+    expect(injection.injected()).toBe(1);
+    expect(await consumers(stream)).toBe(0);
+  }, 30_000);
+
+  test("another pull error still fails at once", async () => {
+    const { jobs, stream } = await deadJob("dlq-400");
+    const injection = injectBadPull(nc, stream);
+    try { await expect(jobs.deadLetters.list()).rejects.toThrow(/bad request/i); }
+    finally { injection.restore(); }
+    expect(injection.injected()).toBe(1);
+    expect(await consumers(stream)).toBe(0);
   }, 30_000);
 
   test("topic dead-letter list does not fail", async () => {
@@ -107,6 +159,7 @@ describe("a transient 503 on a pull", () => {
     try { expect(await topic.deadLetters.list()).toHaveLength(1); }
     finally { injection.restore(); }
     expect(injection.injected()).toBe(1);
+    expect(await consumers(stream)).toBe(0);
   }, 30_000);
 
   test("a queue reader retries within its wait budget", async () => {
@@ -122,6 +175,16 @@ describe("a transient 503 on a pull", () => {
     expect(injection.injected()).toBe(1);
   }, 30_000);
 
+  test("a queue reader reports a lasting 503 instead of an idle queue", async () => {
+    const queue = sync.queue<{ n: number }>({ id: "reader-503-lasting" });
+    await queue.send({ data: { n: 1 } });
+    const reader = await queue.reader();
+    const injection = injectNoResponders(nc, streamName(resourceIdentity(namespace, "queue", "reader-503-lasting")), () => true);
+    try { await expect(reader.receive({ waitMs: 1_500 })).rejects.toThrow("no responders"); }
+    finally { injection.restore(); await reader.close(); }
+    expect(injection.injected()).toBeGreaterThan(1);
+  }, 30_000);
+
   test("a lasting 503 still fails after the NATS API timeout", async () => {
     const { jobs, stream } = await deadJob("dlq-503-lasting");
     const injection = injectNoResponders(nc, stream, () => true);
@@ -129,6 +192,9 @@ describe("a transient 503 on a pull", () => {
     try { await expect(jobs.deadLetters.list()).rejects.toThrow("no responders"); }
     finally { injection.restore(); }
     expect(injection.injected()).toBeGreaterThan(1);
+    // Backoff up to 250 ms keeps an outage to a few dozen attempts.
+    expect(injection.injected()).toBeLessThan(40);
     expect(performance.now() - started).toBeLessThan(15_000);
+    expect(await consumers(stream)).toBe(0);
   }, 30_000);
 });
