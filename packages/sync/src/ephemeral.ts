@@ -1,6 +1,6 @@
 import type { KV } from "@nats-io/kv";
 import { decodeJson, encodeJson } from "./codec.ts";
-import { kvCasPut, kvDelete, kvPut, kvSubjectKeys } from "./kv.ts";
+import { kvCasPut, kvDelete, kvPut, kvReadAuthoritative, kvSubjectKeys } from "./kv.ts";
 import { CursorMismatchError, SnapshotOverflowError, asError } from "./errors.ts";
 import { assertName, assertSubjectLength, decodeSubjectToken, kvBucketName, resourceIdentity, subjectToken } from "./naming.ts";
 import { ensureKv, toStorageType } from "./resources.ts";
@@ -169,22 +169,22 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     runtime.assertActive();
     assertName(input.key, "key");
     const tenantId = input.tenantId ?? DEFAULT_TENANT;
-    const store = await getKv();
+    await declaration.ready();
     const rawKey = kvKey(tenantId, input.key);
+    const ctx = await runtime.context();
     // CAS on the read revision: a concurrent upsert must never be reverted by
-    // a heartbeat republishing the value it read.
+    // a heartbeat republishing the value it read. Read the leader: a lagging
+    // follower can report a live key missing or serve an older revision (#25).
     for (let attempt = 0; attempt < 5; attempt++) {
-      const entry = await store.get(rawKey);
-      if (entry === null || entry.operation !== "PUT") return false;
-      const ctx = await runtime.context();
-      const seq = await kvCasPut(ctx, bucket, rawKey, encodeValue(decodeJson<T>(entry.value)), entry.revision, {
+      const entry = await kvReadAuthoritative(ctx, bucket, rawKey);
+      if (entry.data === null) return false;
+      const seq = await kvCasPut(ctx, bucket, rawKey, encodeValue(decodeJson<T>(entry.data)), entry.revision, {
         ttl: `${ttlSeconds(input.ttlMs)}s`,
       });
       if (seq !== null) return true;
-      // Lost the race — whoever won also refreshed the key's TTL just now,
-      // so the touch goal is already achieved.
-      const current = await store.get(rawKey);
-      if (current !== null && current.operation === "PUT") return true;
+      // Lost the race — whoever won wrote after our leader read and also
+      // refreshed the key's TTL, so the touch goal is already achieved.
+      if ((await kvReadAuthoritative(ctx, bucket, rawKey)).data !== null) return true;
     }
     return false;
   };
@@ -193,11 +193,11 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     runtime.assertActive();
     assertName(input.key, "key");
     const tenantId = input.tenantId ?? DEFAULT_TENANT;
-    const store = await getKv();
+    await declaration.ready();
     const rawKey = kvKey(tenantId, input.key);
-    const entry = await store.get(rawKey);
-    if (entry === null || entry.operation !== "PUT") return false;
     const ctx = await runtime.context();
+    // Read the leader: a lagging follower can report a live key missing (#25).
+    if ((await kvReadAuthoritative(ctx, bucket, rawKey)).data === null) return false;
     await kvDelete(ctx, bucket, rawKey, `${Math.ceil(markerTTL / 1_000)}s`);
     return true;
   };
