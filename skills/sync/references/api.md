@@ -323,8 +323,8 @@ const e = sync.ephemeral<T>({ id, owner?, ttlMs /* required; seconds resolution 
 
 await e.upsert({ tenantId?, key, value, ttlMs? });  // → EphemeralEntry { key, value, revision, updatedAt, expiresAt }
 // snapshot/watch entries omit expiresAt (custom per-key TTLs are unknowable on read)
-await e.touch({ tenantId?, key, ttlMs? });          // boolean; CAS-guarded republish with fresh TTL
-await e.delete({ tenantId?, key });                 // boolean
+await e.touch({ tenantId?, key, ttlMs? });          // boolean; CAS-guarded republish with fresh TTL; leader read (STREAM.MSG.GET)
+await e.delete({ tenantId?, key });                 // boolean; leader read (STREAM.MSG.GET)
 await e.snapshot({ tenantId?, prefix? });           // { entries, revision }; SnapshotOverflowError beyond maxEntries; leader reads: restricted accounts need STREAM.INFO + STREAM.MSG.GET on KV_<bucket>
 for await (const ev of e.watch({ tenantId?, prefix?, after?, signal? })) {
   // { type: "upsert", entry } | { type: "delete"|"expire", key } | { type: "resync_required", requested, firstAvailable }
