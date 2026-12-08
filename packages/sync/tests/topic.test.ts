@@ -4,6 +4,7 @@ import type { NatsConnection } from "@nats-io/nats-core";
 import { createSync } from "../src/sync.ts";
 import type { Sync } from "../src/sync.ts";
 import { ConflictError, CursorMismatchError, ResourceDriftError, RetentionGapError, SyncUsageError } from "../src/errors.ts";
+import { isNoResponders } from "../src/consume.ts";
 import { resourceIdentity, streamName } from "../src/naming.ts";
 import { connectToCluster, uniqueName } from "./cluster.ts";
 import { cleanupNamespaces, collect, testNamespace, waitFor } from "./helpers.ts";
@@ -46,6 +47,28 @@ const failPulls = (id: string, fail: (pull: number) => boolean = (pull) => pull 
     return publish(subject, payload, options);
   };
   return { injected: () => injected, restore: () => { nc.publish = publish; } };
+};
+
+// Intercept consumer creation on a topic stream: "fail" sends it to a missing
+// API subject, so it ends with no responders as during a meta leader change;
+// a promise holds the request until it settles.
+const interceptCreates = (id: string, act: (call: number) => "fail" | Promise<void> | undefined) => {
+  // Ordered consumers use the subject without a consumer name.
+  const create = `$JS.API.CONSUMER.CREATE.${streamName(resourceIdentity(namespace, "topic", id))}`;
+  const request = nc.request.bind(nc);
+  let calls = 0;
+  let injected = 0;
+  nc.request = async (subject, payload, options) => {
+    if (subject !== create && !subject.startsWith(`${create}.`)) return request(subject, payload, options);
+    const action = act(++calls);
+    if (action === "fail") {
+      injected += 1;
+      return request(subject.replace("$JS.API.", "$JS.MISSING."), payload, options);
+    }
+    if (action !== undefined) await action;
+    return request(subject, payload, options);
+  };
+  return { calls: () => calls, injected: () => injected, restore: () => { nc.request = request; } };
 };
 
 beforeAll(async () => {
@@ -683,11 +706,72 @@ describe("hub lifecycle and head", () => {
     const anchor = await topic.publish({ data: { n: 0 } });
     await topic.publish({ data: { n: 1 } });
     const injection = failPulls("replay-503-lasting", () => true);
+    let failure: unknown;
     try {
-      await expect(within(collect(topic.replay({ after: anchor.cursor })), 15_000, "lasting 503 replay")).rejects.toThrow("no responders");
+      failure = await within(collect(topic.replay({ after: anchor.cursor })), 15_000, "lasting 503 replay").then(() => null, (error: unknown) => error);
     } finally { injection.restore(); }
+    expect(failure).toMatchObject({ message: expect.stringContaining("no responders") });
+    // Classified like the other readers' 503 failures.
+    expect(isNoResponders(failure)).toBe(true);
     // Backoff up to 250 ms keeps an outage to a few dozen attempts.
     expect(injection.injected()).toBeGreaterThan(1);
     expect(injection.injected()).toBeLessThan(40);
+  }, 30_000);
+
+  test("a 503 while reopening a read consumer is retried", async () => {
+    const topic = sync.topic<Event>(topicConfig("reopen-503"));
+    const anchor = await topic.publish({ data: { n: 0 } });
+    await topic.publish({ data: { n: 1 } });
+    await topic.publish({ data: { n: 2 } });
+    const pulls = failPulls("reopen-503");
+    // Call 1 opens the replay; calls 2 and 3 reopen it after the pull 503.
+    const creates = interceptCreates("reopen-503", (call) => (call === 2 || call === 3 ? "fail" : undefined));
+    try {
+      const events = await within(collect(topic.replay({ after: anchor.cursor })), 5_000, "replay after a 503 while reopening");
+      expect(events.map((e) => e.data.n)).toEqual([1, 2]);
+    } finally { creates.restore(); pulls.restore(); }
+    expect(pulls.injected()).toBe(1);
+    expect(creates.injected()).toBe(2);
+  }, 20_000);
+
+  test("an abort while a read consumer reopens leaves no consumer running", async () => {
+    const id = "reopen-abort";
+    const topic = sync.topic<Event>(topicConfig(id));
+    const anchor = await topic.publish({ data: { n: 0 } });
+    const stream = streamName(resourceIdentity(namespace, "topic", id));
+    const jsm = await jetstreamManager(nc);
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const controller = new AbortController();
+    const pulls = failPulls(id);
+    const creates = interceptCreates(id, (call) => (call === 2 ? held : undefined));
+    try {
+      const run = collect(topic.follow({ after: anchor.cursor, signal: controller.signal }));
+      await waitFor(() => creates.calls() === 2);
+      controller.abort();
+      release();
+      await topic.publish({ data: { n: 1 } });
+      expect(await within(run, 2_000, "follow aborted while reopening")).toEqual([]);
+    } finally { release(); creates.restore(); pulls.restore(); }
+    await waitFor(async () => (await jsm.streams.info(stream)).state.consumer_count === 0, 5_000);
+  }, 20_000);
+
+  test("a 503 on a refill pull mid-replay delivers every event exactly once", async () => {
+    const topic = sync.topic<Event>(topicConfig("refill-503"));
+    const anchor = await topic.publish({ data: { n: 0 } });
+    // More than one 256-message pull, so consume() refills after 64 events.
+    const total = 300;
+    for (let n = 1; n <= total; n++) await topic.publish({ data: { n } });
+    // Every refill fails until the replay reopens, so consume() cannot
+    // recover on its own with a later pull.
+    const creates = interceptCreates("refill-503", () => undefined);
+    const injection = failPulls("refill-503", (pull) => pull >= 2 && creates.calls() < 2);
+    try {
+      const events = await within(collect(topic.replay({ after: anchor.cursor })), 10_000, "replay after a refill 503");
+      expect(events.map((e) => e.data.n)).toEqual(Array.from({ length: total }, (_, i) => i + 1));
+    } finally { creates.restore(); injection.restore(); }
+    expect(injection.injected()).toBeGreaterThanOrEqual(1);
+    // The replay continued in a second consumer after the 503.
+    expect(creates.calls()).toBe(2);
   }, 30_000);
 });

@@ -1,9 +1,9 @@
 import { AckPolicy, DeliverPolicy, DiscardPolicy, JetStreamApiError, RetentionPolicy } from "@nats-io/jetstream";
 import type { Consumer, ConsumerMessages, JsMsg } from "@nats-io/jetstream";
-import { headers as natsHeaders } from "@nats-io/nats-core";
+import { NoRespondersError, headers as natsHeaders } from "@nats-io/nats-core";
 import { decodeEnvelope, encodeEnvelope, extNumber, extString } from "./codec.ts";
 import type { Envelope, JsonValue } from "./codec.ts";
-import { confirmedAck, emitRun, readStreamOrdered, runPullLoop, settleSuccess } from "./consume.ts";
+import { confirmedAck, emitRun, isNoResponders, readStreamOrdered, runPullLoop, settleSuccess } from "./consume.ts";
 import { ConflictError, CursorMismatchError, NotFoundError, RetentionGapError, StoreFullError, SyncUsageError, asError } from "./errors.ts";
 import { assertName, resourceIdentity, streamName, dlqStreamName, consumerName, subjectRoot, subjectToken, assertSubjectLength } from "./naming.ts";
 import type { ResourceIdentity } from "./naming.ts";
@@ -593,30 +593,57 @@ export const createTopic = <T>(
     // After a pull 503 (a new consumer's pull subject not routed yet, or a
     // leader change) consume() only re-pulls after two missed heartbeats,
     // 30 s by default (#32). Reopen at once from the next undelivered
-    // sequence instead, backing off from 25 ms to 250 ms; give up when no
-    // message or idle check succeeded for one NATS API timeout.
+    // sequence instead, and retry a 503 while creating that consumer the
+    // same way, backing off from 25 ms to 250 ms. Give up when no message or
+    // idle check succeeded for one NATS API timeout.
     let resumeSeq = startSeq;
-    let noResponders = false;
+    let noResponders: Error | undefined;
     let retryUntil: number | undefined;
     let delayMs = 25;
-    const open = async (): Promise<{ consumer: Consumer; messages: ConsumerMessages }> => {
-      const consumer = await ctx.js.consumers.get(stream, {
-        filter_subjects: [subject],
-        deliver_policy: resumeSeq <= 1 ? DeliverPolicy.All : DeliverPolicy.StartSequence,
-        ...(resumeSeq > 1 ? { opt_start_seq: resumeSeq } : {}),
-      });
-      const opened = await consumer.consume({ max_messages: 256 });
-      void (async () => {
-        for await (const status of opened.status()) {
-          if (status.type !== "no_responders") continue;
-          noResponders = true;
-          opened.stop();
-          return;
-        }
-      })().catch(() => {});
-      return { consumer, messages: opened };
+    const backoff = async (cause: Error): Promise<void> => {
+      const now = performance.now();
+      retryUntil ??= now + (ctx.jsm.getOptions().timeout ?? 5_000);
+      if (now + delayMs >= retryUntil) throw new Error(`topic ${config.id}: no responders for its read consumer`, { cause });
+      await Bun.sleep(delayMs);
+      delayMs = Math.min(delayMs * 2, 250);
     };
-    let { consumer, messages } = await open();
+    // Resolves null when the signal aborts before the consumer runs.
+    const open = async (): Promise<{ consumer: Consumer; messages: ConsumerMessages } | null> => {
+      for (;;) {
+        if (options.signal?.aborted) return null;
+        let consumer: Consumer | undefined;
+        try {
+          consumer = await ctx.js.consumers.get(stream, {
+            filter_subjects: [subject],
+            deliver_policy: resumeSeq <= 1 ? DeliverPolicy.All : DeliverPolicy.StartSequence,
+            ...(resumeSeq > 1 ? { opt_start_seq: resumeSeq } : {}),
+          });
+          const opened = await consumer.consume({ max_messages: 256 });
+          // The abort listener only reaches the consumer that ran when it fired.
+          if (options.signal?.aborted) {
+            opened.stop();
+            void consumer.delete().catch(() => {});
+            return null;
+          }
+          void (async () => {
+            for await (const status of opened.status()) {
+              if (status.type !== "no_responders") continue;
+              noResponders = new NoRespondersError(`$JS.API.CONSUMER.MSG.NEXT.${stream}`);
+              opened.stop();
+              return;
+            }
+          })().catch(() => {});
+          return { consumer, messages: opened };
+        } catch (error) {
+          if (!isNoResponders(error)) throw error;
+          void consumer?.delete().catch(() => {});
+          await backoff(asError(error));
+        }
+      }
+    };
+    const first = await open();
+    if (first === null) return;
+    let { consumer, messages } = first;
     const onAbort = (): void => messages.stop();
     options.signal?.addEventListener("abort", onAbort, { once: true });
     if (options.signal?.aborted) onAbort();
@@ -648,16 +675,15 @@ export const createTopic = <T>(
           continue;
         }
         if (winner.done === true) {
-          if (!noResponders || options.signal?.aborted) return;
-          const now = performance.now();
-          retryUntil ??= now + (ctx.jsm.getOptions().timeout ?? 5_000);
-          if (now + delayMs >= retryUntil) throw new Error(`topic ${config.id}: no responders for its read consumer`);
-          await Bun.sleep(delayMs);
-          delayMs = Math.min(delayMs * 2, 250);
-          if (options.signal?.aborted) return;
-          noResponders = false;
+          if (noResponders === undefined || options.signal?.aborted) return;
+          await backoff(noResponders);
+          noResponders = undefined;
+          // Fire-and-forget: the old consumer is stopped, and an ordered
+          // consumer the delete misses expires after its inactivity threshold.
           void consumer.delete().catch(() => {});
-          ({ consumer, messages } = await open());
+          const reopened = await open();
+          if (reopened === null) return;
+          ({ consumer, messages } = reopened);
           next = withIdleTimeout(messages[Symbol.asyncIterator]());
           continue;
         }
