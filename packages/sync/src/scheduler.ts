@@ -789,7 +789,7 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
   };
 
   const process: Scheduler["process"] = async (options = {}) => {
-    runtime.assertActive();
+    runtime.assertNotDraining();
     await declaration.ready();
     const wr = createWorkerRuntime(options, {
       onFinished: () => {

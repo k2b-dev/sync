@@ -110,7 +110,10 @@ export type SyncRuntime = {
   health(): SyncHealth;
   resources(): Promise<SyncResourceSummary[]>;
   drain(options?: { timeoutMs?: number }): Promise<DrainResult>;
+  /** Throws once existing resources can no longer be used: after drain, and during it as soon as no worker is left. */
   assertActive(): void;
+  /** Throws as soon as drain begins: no new workers, readers, declarations, or provisioning. */
+  assertNotDraining(): void;
 };
 
 const MIN_SERVER = { major: 2, minor: 14 };
@@ -139,10 +142,18 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
   let statusMonitorStarted = false;
   let monitorStopped = false;
 
-  const assertActive = (): void => {
+  const assertNotDraining = (): void => {
     if (state === "draining" || state === "stopped") {
       throw new SyncLifecycleError(`sync is ${state}; create a new instance after drain`);
     }
+  };
+
+  // drain() waits for running handlers, so they must be able to finish their
+  // work: send, take a lock, resubmit. A drain that gives up on its handlers
+  // unregisters their workers, which ends this at once.
+  const assertActive = (): void => {
+    if (state === "draining" && workers.size > 0) return;
+    assertNotDraining();
   };
 
   const startStatusMonitor = (): void => {
@@ -254,7 +265,7 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
   };
 
   const ready = async (): Promise<void> => {
-    assertActive();
+    assertNotDraining();
     await baseReady();
     // Declarations registered after the first ready() still provision here.
     const pending = [...declarations.values()].filter((entry) => entry.state === "pending");
@@ -283,6 +294,7 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
       }
       return { ready: () => entryReady(existing), retire: () => retire(key, existing) };
     }
+    assertNotDraining();
     const entry: DeclarationEntry = { ...declaration, state: "pending" };
     declarations.set(key, entry);
     return { ready: () => entryReady(entry), retire: () => retire(key, entry) };
@@ -300,7 +312,7 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
     // Already-provisioned declarations stay usable during drain so in-flight
     // handlers can settle (checkpoint, ack); only new provisioning is refused.
     if (entry.state === "ready") return;
-    assertActive();
+    assertNotDraining();
     // Global readiness first: verifies the server exactly once and provisions
     // everything declared before ready(). Late declarations provision here.
     await baseReady();
@@ -396,7 +408,7 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
     },
     declare,
     registerWorker: (worker) => {
-      assertActive();
+      assertNotDraining();
       workers.add(worker);
     },
     unregisterWorker: (worker) => workers.delete(worker),
@@ -406,5 +418,6 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
     resources,
     drain,
     assertActive,
+    assertNotDraining,
   };
 };

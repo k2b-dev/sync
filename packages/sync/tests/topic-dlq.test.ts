@@ -185,7 +185,7 @@ integration("forced runtime drain aborts recovery and retains the original entry
   expect(await topic.deadLetters.get(entry)).not.toBeNull();
 }, 15_000);
 
-integration("existing mutex leases can extend/release during drain but cannot renew after stop", async () => {
+integration("mutex leases stay usable while drain waits for a worker, and are refused after stop", async () => {
   const instance = createSync({ connection: nc, namespace, application: "topic-dlq-tests" });
   const mutex = instance.mutex({ id: "drain-lease" });
   const lock = await mutex.acquire({ resource: "entry" });
@@ -198,9 +198,12 @@ integration("existing mutex leases can extend/release during drain but cannot re
   await entered.promise;
   const draining = instance.drain({ timeoutMs: 2_000 });
   expect(await mutex.extend(lock!)).toBe(true);
-  await expect(mutex.acquire({ resource: "new" })).rejects.toThrow("draining");
+  const fresh = await mutex.acquire({ resource: "new" });
+  expect(fresh).not.toBeNull();
+  expect(await mutex.release(fresh!)).toBe(true);
   expect(await mutex.release(lock!)).toBe(true);
   release.resolve();
   await draining;
   expect(await mutex.extend(lock!)).toBe(false);
+  await expect(mutex.acquire({ resource: "new" })).rejects.toThrow("stopped");
 }, 15_000);

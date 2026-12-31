@@ -755,7 +755,7 @@ export const createTopic = <T>(
   });
 
   const process: Topic<T>["process"] = async (options, handler) => {
-    runtime.assertActive();
+    runtime.assertNotDraining();
     assertName(options.consumer, "consumer");
     await ensureReady();
     const ctx = await runtime.context();

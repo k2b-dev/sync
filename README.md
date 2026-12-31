@@ -48,6 +48,8 @@ await connection.drain();                // the connection is yours
 
 Worker drain also waits for reserved fetch and provisioning requests across queue, job, topic, pump, and scheduler workers. An idle worker with a stalled broker request can wait for `timeoutMs` plus a 1 s settling period. In that case `sync.drain()` can report `{ timedOut: true, aborted: 0 }`: no user handler was aborted.
 
+While `drain()` waits for a worker, existing resources stay usable: a handler can still send, take a lock, or resubmit its job. New workers, readers, and declarations and `ready()` are refused at once. When the last worker has finished, or `drain()` has given up on its handlers, calls to existing resources are refused too. A lock that is already held can still be released.
+
 ## The two concurrency knobs
 
 These have exactly one meaning everywhere:
