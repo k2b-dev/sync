@@ -24,6 +24,8 @@ export type ProcessOptions = {
 export type WorkerRuntime = {
   worker: Worker;
   readonly stopping: boolean;
+  /** A drain has run out of time and aborted the handlers: start none from here on. */
+  readonly aborting: boolean;
   readonly active: number;
   readonly capacity: number;
   readonly completed: number;
@@ -44,6 +46,8 @@ export type WorkerRuntime = {
   track(fn: (signal: AbortSignal) => Promise<void>, options?: { fromReservation?: boolean }): void;
   /** Resolves when the worker is stopping (used to interrupt long pulls). */
   readonly stopped: Promise<void>;
+  /** The runtime calls these when the connection is back. */
+  readonly reconnectHooks: Set<() => void>;
 };
 
 const assertConcurrency = (value: number): void => {
@@ -67,6 +71,7 @@ export const createWorkerRuntime = (
   let completed = 0;
   let aborted = 0;
   let stopping = false;
+  let aborting = false;
   let finished = false;
   const controllers = new Set<AbortController>();
   const waiters = new Set<() => void>();
@@ -134,6 +139,7 @@ export const createWorkerRuntime = (
       });
     }
     if (active > 0 || reserved > 0) {
+      aborting = true;
       for (const controller of controllers) controller.abort();
       // Give aborted handlers a moment to settle (nak, cleanup).
       const settleDeadline = Date.now() + 1_000;
@@ -172,6 +178,9 @@ export const createWorkerRuntime = (
     get stopping() {
       return stopping;
     },
+    get aborting() {
+      return aborting;
+    },
     get active() {
       return active;
     },
@@ -204,5 +213,6 @@ export const createWorkerRuntime = (
     },
     track,
     stopped,
+    reconnectHooks: new Set(),
   };
 };

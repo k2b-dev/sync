@@ -5,7 +5,7 @@ All primitives are created from a `Sync` instance and share these conventions:
 - Factories perform no I/O; `await handle.ready()` (or the first operation) waits for provisioning. Provisioning refuses (`UnsupportedServerError`) any `maxPayloadBytes`/`maxValueBytes`/`maxPageBytes` the connected server's `max_payload` cannot carry (headers count too — keep a small margin); size the server for the largest publish.
 - `tenantId?` defaults to `"default"`. Ids, tenant ids, keys, and consumer names are non-empty UTF-8 strings ≤ 96 bytes.
 - `meta?: Record<string, JsonValue>` travels with messages/events.
-- `Worker` handles: `{ active, capacity, stop(), drain({ timeoutMs? }), [Symbol.asyncDispose] }`. Drain waits for reserved fetch/provisioning work too; a stalled broker request can use the timeout plus 1 s settlement period, with `sync.drain()` reporting `timedOut: true, aborted: 0` when no handler was aborted.
+- `Worker` handles: `{ active, capacity, stop(), drain({ timeoutMs? }), [Symbol.asyncDispose] }`. Drain waits for reserved fetch/provisioning work too; a stalled broker request can use the timeout plus 1 s settlement period, with `sync.drain()` reporting `timedOut: true, aborted: 0` when no handler was aborted. `stop()` ends pulls, but work already received still runs: `active` can rise shortly after `stop()`, so wait for `drain()`, not for `active === 0`.
 
 ```ts
 type SyncConfig = {

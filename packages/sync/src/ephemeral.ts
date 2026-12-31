@@ -249,7 +249,7 @@ export const createEphemeral = <T>(runtime: SyncRuntime, config: EphemeralConfig
     after?: string;
     signal?: AbortSignal;
   }): AsyncGenerator<EphemeralEvent<T>> {
-    runtime.assertActive();
+    runtime.assertNotDraining();
     const store = await getKv();
 
     let resumeFrom: number | null = null;

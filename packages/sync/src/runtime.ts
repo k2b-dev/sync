@@ -110,7 +110,10 @@ export type SyncRuntime = {
   health(): SyncHealth;
   resources(): Promise<SyncResourceSummary[]>;
   drain(options?: { timeoutMs?: number }): Promise<DrainResult>;
+  /** Throws once existing resources can no longer be used: after drain, and during it as soon as every worker has finished or the deadline has passed. */
   assertActive(): void;
+  /** Throws as soon as drain begins: no new workers, readers, live subscriptions, declarations, or provisioning. */
+  assertNotDraining(): void;
 };
 
 const MIN_SERVER = { major: 2, minor: 14 };
@@ -133,16 +136,26 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
   const liveSubs = new Set<Subscription>();
 
   let state: SyncHealth["state"] = "starting";
+  /** The earliest deadline of all drain() calls. No worker aborts its handlers for a drain before it. */
+  let drainDeadline = Number.POSITIVE_INFINITY;
   let connectionState: SyncHealth["connection"] = "connected";
   let ctxPromise: Promise<ProvisionContext> | null = null;
   let readyPromise: Promise<void> | null = null;
   let statusMonitorStarted = false;
   let monitorStopped = false;
 
-  const assertActive = (): void => {
+  const assertNotDraining = (): void => {
     if (state === "draining" || state === "stopped") {
       throw new SyncLifecycleError(`sync is ${state}; create a new instance after drain`);
     }
+  };
+
+  // drain() waits for running handlers, so they must be able to finish their
+  // work: send, take a lock, resubmit. This ends for all of them at the
+  // deadline, before the first one is aborted.
+  const assertActive = (): void => {
+    if (state === "draining" && workers.size > 0 && Date.now() < drainDeadline) return;
+    assertNotDraining();
   };
 
   const startStatusMonitor = (): void => {
@@ -156,6 +169,7 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
           events.emit({ type: "connection", detail: { status: "reconnecting" } });
         } else if (status.type === "reconnect") {
           connectionState = "connected";
+          for (const worker of workers) for (const hook of worker.reconnectHooks) hook();
           events.emit({ type: "connection", detail: { status: "connected" } });
         }
       }
@@ -254,7 +268,7 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
   };
 
   const ready = async (): Promise<void> => {
-    assertActive();
+    assertNotDraining();
     await baseReady();
     // Declarations registered after the first ready() still provision here.
     const pending = [...declarations.values()].filter((entry) => entry.state === "pending");
@@ -283,6 +297,7 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
       }
       return { ready: () => entryReady(existing), retire: () => retire(key, existing) };
     }
+    assertNotDraining();
     const entry: DeclarationEntry = { ...declaration, state: "pending" };
     declarations.set(key, entry);
     return { ready: () => entryReady(entry), retire: () => retire(key, entry) };
@@ -300,7 +315,7 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
     // Already-provisioned declarations stay usable during drain so in-flight
     // handlers can settle (checkpoint, ack); only new provisioning is refused.
     if (entry.state === "ready") return;
-    assertActive();
+    assertNotDraining();
     // Global readiness first: verifies the server exactly once and provisions
     // everything declared before ready(). Late declarations provision here.
     await baseReady();
@@ -351,19 +366,19 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
   const drain = async (options: { timeoutMs?: number } = {}): Promise<DrainResult> => {
     if (state === "stopped") return { completed: 0, aborted: 0, timedOut: false };
     state = "draining";
-    const timeoutMs = options.timeoutMs ?? 30_000;
-    const deadline = Date.now() + timeoutMs;
+    // At least 1 ms, as for each worker: a drain with nothing to wait for has not timed out.
+    drainDeadline = Math.min(drainDeadline, Date.now() + Math.max(1, options.timeoutMs ?? 30_000));
     const snapshot = [...workers];
     // Only handlers settled during this drain count into the result.
     const baseline = new Map(snapshot.map((worker) => [worker, { completed: worker.completed, aborted: worker.aborted }]));
     await Promise.all(
-      snapshot.map((worker) => worker.worker.drain({ timeoutMs: Math.max(1, deadline - Date.now()) })),
+      snapshot.map((worker) => worker.worker.drain({ timeoutMs: Math.max(1, drainDeadline - Date.now()) })),
     );
     for (const sub of [...liveSubs]) {
       // Bounded: a drain flush cannot complete while disconnected.
       await Promise.race([
         sub.drain().catch(() => {}),
-        Bun.sleep(Math.min(2_000, Math.max(1, deadline - Date.now()))).then(() => sub.unsubscribe()),
+        Bun.sleep(Math.min(2_000, Math.max(1, drainDeadline - Date.now()))).then(() => sub.unsubscribe()),
       ]).catch(() => {});
       liveSubs.delete(sub);
     }
@@ -374,7 +389,8 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
       completed += worker.completed - base.completed;
       aborted += worker.aborted - base.aborted;
     }
-    const timedOut = aborted > 0 || Date.now() > deadline;
+    // An aborted handler can settle within the millisecond of the deadline.
+    const timedOut = aborted > 0 || Date.now() >= drainDeadline;
     if (timedOut) events.emit({ type: "drain_timeout", detail: { aborted } });
     monitorStopped = true;
     state = "stopped";
@@ -396,7 +412,7 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
     },
     declare,
     registerWorker: (worker) => {
-      assertActive();
+      assertNotDraining();
       workers.add(worker);
     },
     unregisterWorker: (worker) => workers.delete(worker),
@@ -406,5 +422,6 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
     resources,
     drain,
     assertActive,
+    assertNotDraining,
   };
 };

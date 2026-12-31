@@ -508,7 +508,7 @@ export const createTopic = <T>(
   };
 
   async function* liveIterator(tenantId: string, signal?: AbortSignal): AsyncGenerator<TopicLiveEvent<T>> {
-    runtime.assertActive();
+    runtime.assertNotDraining();
     await ensureReady();
     if (signal?.aborted) return;
     const sub = runtime.nc.subscribe(eventSubject(tenantId));
@@ -566,7 +566,8 @@ export const createTopic = <T>(
     follow: boolean;
     signal?: AbortSignal;
   }): AsyncGenerator<TopicEvent<T>> {
-    runtime.assertActive();
+    if (options.follow) runtime.assertNotDraining();
+    else runtime.assertActive();
     await ensureReady();
     if (options.signal?.aborted) return;
     const ctx = await runtime.context();
@@ -755,7 +756,7 @@ export const createTopic = <T>(
   });
 
   const process: Topic<T>["process"] = async (options, handler) => {
-    runtime.assertActive();
+    runtime.assertNotDraining();
     assertName(options.consumer, "consumer");
     await ensureReady();
     const ctx = await runtime.context();
@@ -1225,7 +1226,7 @@ export const createTopic = <T>(
       bufferLimit?: number;
       signal?: AbortSignal;
     }): AsyncGenerator<TopicEvent<T>> {
-      runtime.assertActive();
+      runtime.assertNotDraining();
       if (closed) throw new SyncUsageError(`topic ${config.id}: hub for tenant ${tenantId} is closed`);
       if (options.signal?.aborted) return;
       const afterSeq = options.after === undefined ? null : parseCursor(identity, options.after, "after");

@@ -609,7 +609,7 @@ export const createQueueCore = <T, D = T>(
   };
 
   const process: QueueCore<T>["process"] = async (options, handler, onFailure) => {
-    runtime.assertActive();
+    runtime.assertNotDraining();
     await declaration.ready();
     const ctx = await runtime.context();
     const durables = await ensureWorkConsumers(ctx);
@@ -657,6 +657,8 @@ export const createQueueCore = <T, D = T>(
       }
 
       while (true) {
+        // A drain can give up while admit() waits for the server.
+        if (signal.aborted) return; // comes back after ackWait
         const message = toMessage(envelope, msg, signal, attempt);
         const settled = emitRun(runtime.events, config.id, kind, {
           id: message.messageId,
@@ -755,7 +757,7 @@ export const createQueueCore = <T, D = T>(
   // ==========================
 
   const reader: QueueCore<T>["reader"] = async (options = {}) => {
-    runtime.assertActive();
+    runtime.assertNotDraining();
     if (ordering.mode === "partitioned") {
       throw new SyncUsageError(`${label} is partitioned; use process() — reader() supports unpartitioned queues`);
     }

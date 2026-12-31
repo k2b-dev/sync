@@ -660,7 +660,7 @@ export const createPump = <Input, Cursor, Item extends PumpItem>(
   };
 
   const process: Pump<Input, Cursor>["process"] = async (options = {}) => {
-    runtime.assertActive();
+    runtime.assertNotDraining();
     await declaration.ready();
     const ctx = await runtime.context();
     await ensureConsumer(ctx, wakeStream, {

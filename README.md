@@ -48,6 +48,12 @@ await connection.drain();                // the connection is yours
 
 Worker drain also waits for reserved fetch and provisioning requests across queue, job, topic, pump, and scheduler workers. An idle worker with a stalled broker request can wait for `timeoutMs` plus a 1 s settling period. In that case `sync.drain()` can report `{ timedOut: true, aborted: 0 }`: no user handler was aborted.
 
+While `drain()` waits for a worker, existing resources stay usable: a handler can still send, take a lock, or resubmit its job. New workers, readers, live subscriptions (`live`, `follow`, `watch`, and hubs), and declarations and `ready()` are refused at once. When the last worker has finished, or `drain()` gives up on its handlers and aborts them, calls to existing resources are refused too. A lock that is already held can still be released.
+
+A stopping worker still handles what it has received, or receives while its pull ends. A handler can therefore begin shortly after `stop()`, and `drain()` waits for it like for any other. Ending a pull usually takes a few milliseconds, and up to about 250 ms if the pull has just begun. Once `drain()` has given up on its handlers, no handler begins.
+
+One case still waits for `ackWaitMs`: in a cluster, a message published within about a millisecond of the stop can be lost between two nodes, because NATS cannot cancel a pull. Work that reaches a worker after `drain()` has given up, or whose worker crashes, waits as well.
+
 ## The two concurrency knobs
 
 These have exactly one meaning everywhere:
