@@ -330,12 +330,12 @@ describe("a worker that stops with a delivery it has not begun", () => {
         // The delivery arrives, but no answer to the lookups that follow it.
         onDelivery(connection, proxy.hold, delivered.resolve);
         const stopping = createSync({ connection, namespace, application: "tests" });
-        await subject.process(stopping, {}, runs);
+        const worker = await subject.process(stopping, {}, runs);
         await delivered.promise;
         await stopping.drain({ timeoutMs: 1 });
+        expect(worker.active).toBe(1); // the lookup is still open
         proxy.release();
-        await connection.flush();
-        await Bun.sleep(500);
+        await waitFor(() => worker.active === 0);
         expect(runs).toEqual([]);
       } finally {
         await connection.close();
