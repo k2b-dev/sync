@@ -43,7 +43,10 @@ const holdingProxy = async () => {
   let armed = false;
   let unsubscribed = false;
   let client: Socket | undefined;
-  const server = createServer((downstream) => {
+  let gate: PromiseWithResolvers<void> | null = null;
+  const server = createServer(async (downstream) => {
+    downstream.on("error", () => {});
+    await gate?.promise;
     const upstream = tcpConnect(Number(node.port), node.hostname);
     client = downstream;
     for (const socket of [downstream, upstream]) {
@@ -52,21 +55,29 @@ const holdingProxy = async () => {
       socket.on("close", () => { downstream.destroy(); upstream.destroy(); });
     }
     downstream.pipe(upstream);
-    downstream.on("data", (data) => { if (held !== null && data.includes("UNSUB ")) unsubscribed = true; });
+    downstream.on("data", (data) => { if (data.includes("UNSUB ")) unsubscribed = true; });
     upstream.on("data", (data) => {
       // A JetStream delivery carries its ack subject as reply.
-      if (armed && data.includes("$JS.ACK.")) held ??= [];
+      if (armed && held === null && data.includes("$JS.ACK.")) { held = []; unsubscribed = false; }
       if (held === null) downstream.write(data); else held.push(data);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
     url: `nats://127.0.0.1:${(server.address() as AddressInfo).port}`,
-    hold: () => { held ??= []; },
+    hold: () => { held ??= []; unsubscribed = false; },
+    /** Break the connection. The next one gets through only after restore(). */
+    cut: () => {
+      gate = Promise.withResolvers();
+      unsubscribed = false;
+      for (const socket of sockets) socket.destroy();
+      sockets.clear();
+    },
+    restore: () => { gate?.resolve(); gate = null; },
     /** Hold from the first delivery on. */
     holdFromDelivery: () => { armed = true; },
     holds: () => held !== null,
-    /** Whether the client has ended its pull since hold(). */
+    /** Whether the client has ended its pull since it was held or cut. */
     sawUnsubscribe: () => unsubscribed,
     release: () => {
       for (const data of held ?? []) client?.write(data);
@@ -74,6 +85,7 @@ const holdingProxy = async () => {
       armed = false;
     },
     close: () => {
+      gate?.resolve();
       for (const socket of sockets) socket.destroy();
       server.close();
     },
@@ -364,6 +376,63 @@ describe("a worker that stops with a delivery it has not begun", () => {
     expect({ seen: seen.toSorted(), peak }).toEqual({ seen: [1, 2], peak: 2 });
     expect(await openWork(config.id)).toBe(3);
   }, 30_000);
+
+  for (const stops of [false, true]) {
+    test(`a reconnect during a partly delivered pull keeps to concurrency and loses nothing (${stops ? "stopping" : "running"})`, async () => {
+      const config = { id: `reconnect-${stops}`, delivery };
+      const queue = sync.queue<number>(config);
+      await queue.send({ data: 1 });
+      const proxy = await holdingProxy();
+      const connection = await connectToCluster({ name: "reconnecting-worker", servers: [proxy.url] });
+      const reconnected = Promise.withResolvers<void>();
+      void (async () => {
+        for await (const { type } of connection.status()) if (type === "reconnect") reconnected.resolve();
+      })();
+      const seen: { data: number; attempt: number }[] = [];
+      const begun = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let running = 0;
+      let peak = 0;
+      try {
+        const worker = createSync({ connection, namespace, application: "tests" });
+        const working = worker.queue<number>(config);
+        await worker.ready();
+        await Bun.sleep(400); // the client dials at most every 350 ms; from here on at once
+        await working.process({ concurrency: 2 }, async ({ data, attempt }) => {
+          seen.push({ data, attempt });
+          peak = Math.max(peak, ++running);
+          begun.resolve();
+          await release.promise;
+          running -= 1;
+        });
+        await begun.promise;
+        const stopped = stops ? worker.drain({ timeoutMs: 10_000 }) : undefined;
+        proxy.cut();
+        await queue.sendBatch([2, 3].map((data) => ({ data })));
+        proxy.restore();
+        await reconnected.promise;
+        await waitFor(stops ? proxy.sawUnsubscribe : () => seen.length >= 2);
+        // Everything the server has sent by now has arrived after this.
+        await openWork(config.id);
+        await connection.flush();
+        expect(peak).toBeLessThanOrEqual(2);
+        release.resolve();
+        if (!stops) await waitFor(() => seen.length === 3);
+        // A slot that is counted wrong would keep drain waiting.
+        expect(await (stopped ?? worker.drain({ timeoutMs: 3_000 }))).toMatchObject({ aborted: 0, timedOut: false });
+        const next = await queue.process({}, async ({ data, attempt }) => { seen.push({ data, attempt }); });
+        try {
+          await waitFor(async () => (await openWork(config.id)) === 0);
+        } finally { await next.drain(); }
+        expect(seen.toSorted((a, b) => a.data - b.data)).toEqual([1, 2, 3].map((data) => ({ data, attempt: 1 })));
+        expect(await queue.deadLetters.list()).toEqual([]);
+      } finally {
+        release.resolve();
+        await connection.close();
+        proxy.close();
+      }
+    }, 30_000);
+  }
 
   test("a handler that begins during sync.drain() can send, lock and resubmit", async () => {
     const config = { id: "uses-sync", delivery };

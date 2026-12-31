@@ -46,6 +46,8 @@ export type WorkerRuntime = {
   track(fn: (signal: AbortSignal) => Promise<void>, options?: { fromReservation?: boolean }): void;
   /** Resolves when the worker is stopping (used to interrupt long pulls). */
   readonly stopped: Promise<void>;
+  /** The runtime calls these when the connection is back. */
+  readonly reconnectHooks: Set<() => void>;
 };
 
 const assertConcurrency = (value: number): void => {
@@ -211,5 +213,6 @@ export const createWorkerRuntime = (
     },
     track,
     stopped,
+    reconnectHooks: new Set(),
   };
 };

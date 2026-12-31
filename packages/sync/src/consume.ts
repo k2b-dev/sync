@@ -96,21 +96,22 @@ const PULL_SETTLE_MS = 250;
  * that was waiting when the pull began would hit that moment most often, so a
  * young pull first gets time to receive it. What remains is a message that is
  * published within about a millisecond of the stop.
- *
- * `pulledAt` is the performance.now() of the fetch.
  */
-const endPull = (batch: ConsumerMessages, pulledAt: number): void => {
+const endPull = (batch: ConsumerMessages): void => {
   const sub = "sub" in batch ? batch.sub : undefined;
   if (typeof sub !== "object" || sub === null || !("drain" in sub) || typeof sub.drain !== "function") {
     batch.stop();
     return;
   }
-  const { drain } = sub;
-  let timer = setTimeout(() => {
-    // Bounded: no confirmation arrives while disconnected.
-    timer = setTimeout(() => batch.stop(), END_PULL_TIMEOUT_MS);
-    Promise.resolve(drain.call(sub)).catch(() => batch.stop());
-  }, Math.max(0, pulledAt + PULL_SETTLE_MS - performance.now()));
+  // Bounded: no confirmation arrives while disconnected.
+  const timer = setTimeout(() => batch.stop(), END_PULL_TIMEOUT_MS);
+  Promise.resolve(sub.drain()).catch(() => batch.stop());
+  void batch.closed().finally(() => clearTimeout(timer));
+};
+
+/** End a pull for a stop. `pulledAt` is the performance.now() of the fetch. */
+const endSettledPull = (batch: ConsumerMessages, pulledAt: number): void => {
+  const timer = setTimeout(() => endPull(batch), Math.max(0, pulledAt + PULL_SETTLE_MS - performance.now()));
   void batch.closed().finally(() => clearTimeout(timer));
 };
 
@@ -147,8 +148,14 @@ export const runPullLoop = async (
   let currentBatch: ConsumerMessages | null = null;
   let pulledAt = 0;
   wr.stopped.then(() => {
-    if (currentBatch !== null) endPull(currentBatch, pulledAt);
+    if (currentBatch !== null) endSettledPull(currentBatch, pulledAt);
   });
+  // After a reconnect the client asks for the full number again, although a
+  // part has arrived: more than there are slots. End the pull before that; the
+  // next one asks for the slots that are free.
+  const onReconnect = (): void => {
+    if (currentBatch !== null) endPull(currentBatch);
+  };
 
   while (!wr.stopping && !(options.shouldStop?.() ?? false)) {
     const granted = wr.reserve(Math.min(wr.freeSlots(), options.maxBatch ?? Number.POSITIVE_INFINITY));
@@ -168,9 +175,10 @@ export const runPullLoop = async (
         const batch = await consumer.fetch({ max_messages: granted, expires: Math.max(options.pollExpiresMs ?? 5_000, 1_000) });
         currentBatch = batch;
         pulledAt = performance.now();
+        wr.reconnectHooks.add(onReconnect);
         // stop() may have fired while the fetch call was in flight — the
         // one-shot stop hook saw currentBatch === null then.
-        if (wr.stopping) endPull(batch, pulledAt);
+        if (wr.stopping) endSettledPull(batch, pulledAt);
         for await (const msg of batch) {
           if (wr.aborting) break; // comes back after ackWait
           started += 1;
@@ -190,6 +198,7 @@ export const runPullLoop = async (
               }),
             { fromReservation: true },
           );
+          if (started === granted) break; // never a handler without its slot
         }
       }
     } catch (error) {
@@ -203,6 +212,7 @@ export const runPullLoop = async (
       await Promise.race([Bun.sleep(1_000), wr.stopped]);
     } finally {
       currentBatch = null;
+      wr.reconnectHooks.delete(onReconnect);
       wr.releaseReserved(granted - started);
     }
     if (started === 0) {

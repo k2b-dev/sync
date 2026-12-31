@@ -167,6 +167,7 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
           events.emit({ type: "connection", detail: { status: "reconnecting" } });
         } else if (status.type === "reconnect") {
           connectionState = "connected";
+          for (const worker of workers) for (const hook of worker.reconnectHooks) hook();
           events.emit({ type: "connection", detail: { status: "connected" } });
         }
       }
