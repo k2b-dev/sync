@@ -171,6 +171,63 @@ describe("sync.drain() and calls to existing resources", () => {
     expect(answer).toMatchObject({ name: "SyncLifecycleError" });
   }, 30_000);
 
+  test("workers that reach the same deadline are all refused from the first abort on", async () => {
+    const sync = instance();
+    const queues = ["first", "second"].map((id) => sync.queue<number>({ id: `deadline-${id}` }));
+    const target = sync.queue<number>({ id: "deadline-target" });
+    await sync.ready();
+    const answers: unknown[] = [];
+    await Promise.all(queues.map(async (queue) => {
+      const entered = Promise.withResolvers<void>();
+      await queue.process({}, async ({ signal }) => {
+        entered.resolve();
+        await new Promise<void>((resolve) => { signal.addEventListener("abort", () => resolve(), { once: true }); });
+        answers.push(await target.send({ data: 1 }).then(() => "sent", (error: unknown) => error));
+      });
+      await queue.send({ data: 1 });
+      await entered.promise;
+    }));
+    expect((await sync.drain({ timeoutMs: 100 })).timedOut).toBe(true);
+    expect(answers).toMatchObject([{ name: "SyncLifecycleError" }, { name: "SyncLifecycleError" }]);
+  }, 30_000);
+
+  for (const timeouts of [[50, 10_000], [10_000, 50]]) {
+    test(`two drains at once keep the earlier deadline (${timeouts.join(", then ")} ms)`, async () => {
+      const sync = instance();
+      const queue = sync.queue<number>({ id: `twice-${timeouts[0]}` });
+      const target = sync.queue<number>({ id: "twice-target" });
+      await sync.ready();
+      const entered = Promise.withResolvers<void>();
+      let answer: unknown;
+      await queue.process({}, async ({ signal }) => {
+        entered.resolve();
+        await new Promise<void>((resolve) => { signal.addEventListener("abort", () => resolve(), { once: true }); });
+        answer = await target.send({ data: 1 }).then(() => "sent", (error: unknown) => error);
+      });
+      await queue.send({ data: 1 });
+      await entered.promise;
+      const results = await Promise.all(timeouts.map((timeoutMs) => sync.drain({ timeoutMs })));
+      expect(results.map(({ timedOut }) => timedOut)).toEqual([true, true]);
+      expect(answer).toMatchObject({ name: "SyncLifecycleError" });
+    }, 30_000);
+  }
+
+  test("a worker's own drain that gave up on an open pull is no timeout of sync.drain()", async () => {
+    const sync = instance();
+    const worker = await sync.queue<number>({ id: "own-drain" }).process({}, async () => {});
+    const own = worker.drain({ timeoutMs: 0 }); // gives up at once on the slot reserved for the pull
+    expect(await sync.drain({ timeoutMs: 10_000 })).toEqual({ completed: 0, aborted: 0, timedOut: false });
+    await own;
+  }, 30_000);
+
+  test("a drain with nothing to wait for has not timed out, even with timeoutMs 0", async () => {
+    const sync = instance();
+    await sync.ready();
+    const clock = spyOn(Date, "now").mockReturnValue(Date.now());
+    try { expect((await sync.drain({ timeoutMs: 0 })).timedOut).toBe(false); }
+    finally { clock.mockRestore(); }
+  }, 30_000);
+
   test("drain reports a timeout even if the aborted handler settles at once", async () => {
     const sync = instance();
     const queue = sync.queue<number>({ id: "settles-at-once" });

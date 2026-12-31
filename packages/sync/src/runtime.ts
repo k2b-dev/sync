@@ -110,7 +110,7 @@ export type SyncRuntime = {
   health(): SyncHealth;
   resources(): Promise<SyncResourceSummary[]>;
   drain(options?: { timeoutMs?: number }): Promise<DrainResult>;
-  /** Throws once existing resources can no longer be used: after drain, and during it as soon as every worker has finished or been aborted. */
+  /** Throws once existing resources can no longer be used: after drain, and during it as soon as every worker has finished or the deadline has passed. */
   assertActive(): void;
   /** Throws as soon as drain begins: no new workers, readers, live subscriptions, declarations, or provisioning. */
   assertNotDraining(): void;
@@ -136,6 +136,8 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
   const liveSubs = new Set<Subscription>();
 
   let state: SyncHealth["state"] = "starting";
+  /** The earliest deadline of all drain() calls. No worker aborts its handlers for a drain before it. */
+  let drainDeadline = Number.POSITIVE_INFINITY;
   let connectionState: SyncHealth["connection"] = "connected";
   let ctxPromise: Promise<ProvisionContext> | null = null;
   let readyPromise: Promise<void> | null = null;
@@ -149,10 +151,10 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
   };
 
   // drain() waits for running handlers, so they must be able to finish their
-  // work: send, take a lock, resubmit. This ends for a worker as soon as its
-  // drain gives up on the handlers and aborts them.
+  // work: send, take a lock, resubmit. This ends for all of them at the
+  // deadline, before the first one is aborted.
   const assertActive = (): void => {
-    if (state === "draining" && [...workers].some((worker) => !worker.aborting)) return;
+    if (state === "draining" && workers.size > 0 && Date.now() < drainDeadline) return;
     assertNotDraining();
   };
 
@@ -364,19 +366,19 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
   const drain = async (options: { timeoutMs?: number } = {}): Promise<DrainResult> => {
     if (state === "stopped") return { completed: 0, aborted: 0, timedOut: false };
     state = "draining";
-    const timeoutMs = options.timeoutMs ?? 30_000;
-    const deadline = Date.now() + timeoutMs;
+    // At least 1 ms, as for each worker: a drain with nothing to wait for has not timed out.
+    drainDeadline = Math.min(drainDeadline, Date.now() + Math.max(1, options.timeoutMs ?? 30_000));
     const snapshot = [...workers];
     // Only handlers settled during this drain count into the result.
     const baseline = new Map(snapshot.map((worker) => [worker, { completed: worker.completed, aborted: worker.aborted }]));
     await Promise.all(
-      snapshot.map((worker) => worker.worker.drain({ timeoutMs: Math.max(1, deadline - Date.now()) })),
+      snapshot.map((worker) => worker.worker.drain({ timeoutMs: Math.max(1, drainDeadline - Date.now()) })),
     );
     for (const sub of [...liveSubs]) {
       // Bounded: a drain flush cannot complete while disconnected.
       await Promise.race([
         sub.drain().catch(() => {}),
-        Bun.sleep(Math.min(2_000, Math.max(1, deadline - Date.now()))).then(() => sub.unsubscribe()),
+        Bun.sleep(Math.min(2_000, Math.max(1, drainDeadline - Date.now()))).then(() => sub.unsubscribe()),
       ]).catch(() => {});
       liveSubs.delete(sub);
     }
@@ -388,7 +390,7 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
       aborted += worker.aborted - base.aborted;
     }
     // An aborted handler can settle within the millisecond of the deadline.
-    const timedOut = snapshot.some((worker) => worker.aborting) || Date.now() > deadline;
+    const timedOut = aborted > 0 || Date.now() >= drainDeadline;
     if (timedOut) events.emit({ type: "drain_timeout", detail: { aborted } });
     monitorStopped = true;
     state = "stopped";

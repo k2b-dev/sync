@@ -198,7 +198,7 @@ export const runPullLoop = async (
               }),
             { fromReservation: true },
           );
-          if (started === granted) break; // never a handler without its slot
+          if (started === granted) break; // only a safeguard: no surplus arrives, see onReconnect
         }
       }
     } catch (error) {
