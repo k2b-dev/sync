@@ -59,10 +59,10 @@ describe("queue delivery", () => {
   test("delayMs delivers later without occupying a handler slot", async () => {
     const queue = sync.queue<Task>({ id: "delay" });
     const deliveredAt: number[] = [];
-    const start = Date.now();
     const w = await queue.process({}, async () => {
       deliveredAt.push(Date.now() - start);
     });
+    const start = Date.now();
     await queue.send({ data: { n: 1 }, delayMs: 1_500 });
     await queue.send({ data: { n: 2 } });
     await waitFor(() => deliveredAt.length === 2, 15_000);
