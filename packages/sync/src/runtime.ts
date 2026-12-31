@@ -110,9 +110,9 @@ export type SyncRuntime = {
   health(): SyncHealth;
   resources(): Promise<SyncResourceSummary[]>;
   drain(options?: { timeoutMs?: number }): Promise<DrainResult>;
-  /** Throws once existing resources can no longer be used: after drain, and during it as soon as no worker is left. */
+  /** Throws once existing resources can no longer be used: after drain, and during it as soon as every worker has finished or been aborted. */
   assertActive(): void;
-  /** Throws as soon as drain begins: no new workers, readers, declarations, or provisioning. */
+  /** Throws as soon as drain begins: no new workers, readers, live subscriptions, declarations, or provisioning. */
   assertNotDraining(): void;
 };
 
@@ -149,10 +149,10 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
   };
 
   // drain() waits for running handlers, so they must be able to finish their
-  // work: send, take a lock, resubmit. A drain that gives up on its handlers
-  // unregisters their workers, which ends this at once.
+  // work: send, take a lock, resubmit. This ends for a worker as soon as its
+  // drain gives up on the handlers and aborts them.
   const assertActive = (): void => {
-    if (state === "draining" && workers.size > 0) return;
+    if (state === "draining" && [...workers].some((worker) => !worker.aborting)) return;
     assertNotDraining();
   };
 

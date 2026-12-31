@@ -100,6 +100,47 @@ describe("sync.drain() and calls to existing resources", () => {
     await expect(idle.send({ data: 2 })).rejects.toThrow("stopped");
   }, 30_000);
 
+  test("live subscriptions are refused as soon as drain begins, one-time reads are not", async () => {
+    const sync = instance();
+    const queue = sync.queue<number>({ id: "busy-reads" });
+    const topic = sync.topic<number>({ id: "reads", retention: { maxAgeMs: 3_600_000, maxBytes: 1024 ** 2 } });
+    const ephemeral = sync.ephemeral<number>({ id: "reads", ttlMs: 60_000 });
+    const objects = sync.objectStore({ id: "reads", retention: { maxAgeMs: 3_600_000, maxBytes: 1024 ** 2 }, maxObjectBytes: 1024 });
+    await sync.ready();
+    await topic.publish({ data: 1 });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await queue.process({}, async () => { entered.resolve(); await release.promise; });
+    await queue.send({ data: 1 });
+    await entered.promise;
+    const drained = sync.drain({ timeoutMs: 10_000 });
+    const signal = AbortSignal.timeout(2_000);
+    try {
+      const subscriptions: Record<string, AsyncIterable<unknown>> = {
+        live: topic.live({ signal }),
+        follow: topic.follow({ signal }),
+        hub: topic.hub().subscribe({ signal }),
+        ephemeral: ephemeral.watch({ signal }),
+        objects: objects.watch({ signal }),
+      };
+      const refused: Record<string, string> = {};
+      await Promise.all(Object.entries(subscriptions).map(async ([name, events]) => {
+        try {
+          for await (const _ of events) break;
+          refused[name] = "not refused";
+        } catch (error) { refused[name] = error instanceof Error ? error.name : String(error); }
+      }));
+      expect(refused).toEqual(Object.fromEntries(Object.keys(subscriptions).map((name) => [name, "SyncLifecycleError"])));
+
+      const replayed: number[] = [];
+      for await (const { data } of topic.replay()) replayed.push(data);
+      expect(replayed).toEqual([1]);
+      expect((await ephemeral.snapshot()).entries).toEqual([]);
+      for await (const _ of objects.list()) throw new Error("the store is empty");
+    } finally { release.resolve(); }
+    await drained;
+  }, 30_000);
+
   test("without a worker, drain refuses calls at once", async () => {
     const sync = instance();
     const queue = sync.queue<number>({ id: "no-worker" });
@@ -107,6 +148,27 @@ describe("sync.drain() and calls to existing resources", () => {
     const drained = sync.drain();
     await expect(queue.send({ data: 1 })).rejects.toThrow("draining");
     await drained;
+  }, 30_000);
+
+  test("an aborted handler is refused at the moment of its abort", async () => {
+    const sync = instance();
+    const queue = sync.queue<number>({ id: "aborted" });
+    const target = sync.queue<number>({ id: "aborted-target" });
+    await sync.ready();
+    const entered = Promise.withResolvers<void>();
+    let state: string | undefined;
+    let answer: unknown;
+    await queue.process({}, async ({ signal }) => {
+      entered.resolve();
+      await new Promise<void>((resolve) => { signal.addEventListener("abort", () => resolve(), { once: true }); });
+      state = sync.health().state;
+      answer = await target.send({ data: 1 }).catch((error: unknown) => error);
+    });
+    await queue.send({ data: 1 });
+    await entered.promise;
+    await sync.drain({ timeoutMs: 50 });
+    expect(state).toBe("draining");
+    expect(answer).toMatchObject({ name: "SyncLifecycleError" });
   }, 30_000);
 
   test("a handler that ignores its abort is refused once drain has given up", async () => {

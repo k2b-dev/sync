@@ -317,7 +317,7 @@ export const createObjectStore = (runtime: SyncRuntime, config: ObjectStoreConfi
     prefix?: string;
     signal?: AbortSignal;
   }): AsyncGenerator<ObjectStoreEvent> {
-    runtime.assertActive();
+    runtime.assertNotDraining();
     const store = await getStore();
     if (input.signal?.aborted) return;
     const iterator = await store.watch({ includeHistory: false, ignoreDeletes: false });
