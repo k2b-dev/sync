@@ -657,6 +657,8 @@ export const createQueueCore = <T, D = T>(
       }
 
       while (true) {
+        // A drain can give up while admit() waits for the server.
+        if (signal.aborted) return; // comes back after ackWait
         const message = toMessage(envelope, msg, signal, attempt);
         const settled = emitRun(runtime.events, config.id, kind, {
           id: message.messageId,

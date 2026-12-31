@@ -676,6 +676,9 @@ export const createScheduler = (runtime: SyncRuntime, config: SchedulerConfig): 
             }
           })).runNumber;
 
+    // A drain can give up while the lookups above wait for the server.
+    if (signal.aborted) return; // comes back after ackWait
+
     runtime.events.emit({
       type: "schedule_tick",
       resource: config.id,
