@@ -387,7 +387,8 @@ export const createRuntime = (config: SyncConfig): SyncRuntime => {
       completed += worker.completed - base.completed;
       aborted += worker.aborted - base.aborted;
     }
-    const timedOut = aborted > 0 || Date.now() > deadline;
+    // An aborted handler can settle within the millisecond of the deadline.
+    const timedOut = snapshot.some((worker) => worker.aborting) || Date.now() > deadline;
     if (timedOut) events.emit({ type: "drain_timeout", detail: { aborted } });
     monitorStopped = true;
     state = "stopped";

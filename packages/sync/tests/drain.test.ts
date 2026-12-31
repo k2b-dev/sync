@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/nats-core";
 import { createSync } from "../src/sync.ts";
@@ -169,6 +169,27 @@ describe("sync.drain() and calls to existing resources", () => {
     await sync.drain({ timeoutMs: 50 });
     expect(state).toBe("draining");
     expect(answer).toMatchObject({ name: "SyncLifecycleError" });
+  }, 30_000);
+
+  test("drain reports a timeout even if the aborted handler settles at once", async () => {
+    const sync = instance();
+    const queue = sync.queue<number>({ id: "settles-at-once" });
+    const entered = Promise.withResolvers<void>();
+    await queue.process({}, async ({ signal }) => {
+      entered.resolve();
+      await new Promise<void>((resolve) => { signal.addEventListener("abort", () => resolve(), { once: true }); });
+      throw new Error("aborted");
+    });
+    await queue.send({ data: 1 });
+    await entered.promise;
+    // The clock stands still at the deadline, as if everything after it took no time.
+    const begin = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(begin);
+    try {
+      const drained = sync.drain({ timeoutMs: 50 });
+      clock.mockReturnValue(begin + 50);
+      expect((await drained).timedOut).toBe(true);
+    } finally { clock.mockRestore(); }
   }, 30_000);
 
   test("a handler that ignores its abort is refused once drain has given up", async () => {
